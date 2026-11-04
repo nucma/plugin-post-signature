@@ -1,0 +1,19 @@
+apiVersion: plugin.halo.run/v1alpha1
+kind: Plugin
+metadata:
+  name: PluginPostSignature
+spec:
+  version: 0.0.1
+  requires: ">=2.27.0"
+  author:
+    name: chenhufei
+    website: https://github.com/chenhufei
+  displayName: "文章署名"
+  description: "在文章列表里直接为每篇文章设置自定义署名文字，写入元数据 nucma.cn/author，不绑定注册用户。"
+  license:
+    - name: "GPL-3.0"
+      url: "https://gitee.com/nucma/plugin-post-signature/blob/main/LICENSE"
+  homepage: https://gitee.com/nucma/plugin-post-signature
+  repo: https://gitee.com/nucma/plugin-post-signature
+  issues: https://gitee.com/nucma/plugin-post-signature/issues
+  enabled: true

@@ -1,0 +1,64 @@
+plugins {
+    id "com.github.node-gradle.node" version "7.1.0"
+    id "run.halo.plugin.devtools" version "0.6.2"
+    id 'java'
+}
+
+group 'run.halo.signature'
+version '0.0.1'
+
+repositories {
+    maven { url 'https://maven.aliyun.com/repository/public' }
+    mavenCentral()
+}
+
+dependencies {
+    implementation platform('run.halo.tools.platform:plugin:2.27.1')
+    compileOnly 'run.halo.app:api'
+
+    testImplementation 'run.halo.app:api'
+    testImplementation 'org.springframework.boot:spring-boot-starter-test'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+}
+
+test {
+    useJUnitPlatform()
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = "UTF-8"
+    options.release = 21
+    options.compilerArgs << '-parameters'
+}
+
+node {
+    // 使用开发机已有的 Node，避免构建时再下载一份。
+    download = false
+    version = '24.15.0'
+    pnpmVersion = '10.22.0'
+    nodeProjectDir = file("${project.projectDir}/ui")
+}
+
+tasks.register('installDepsForUI', PnpmTask) {
+    args = ['install']
+}
+
+tasks.register('buildFrontend', PnpmTask) {
+    args = ['build']
+    dependsOn('installDepsForUI')
+}
+
+// 控制台前端必须先构建完成，否则打进 jar 的是上一版界面。
+tasks.named('processResources') {
+    dependsOn('buildFrontend')
+}
+
+halo {
+    version = '2.27.1'
+}
