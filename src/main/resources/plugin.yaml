@@ -12,8 +12,8 @@ spec:
   description: "在文章列表里直接为每篇文章设置自定义署名文字，写入元数据 nucma.cn/author，不绑定注册用户。"
   license:
     - name: "GPL-3.0"
-      url: "https://github.com/chenhufei/plugin-post-signature/blob/main/LICENSE"
-  homepage: https://github.com/chenhufei/plugin-post-signature
-  repo: https://github.com/chenhufei/plugin-post-signature
-  issues: https://github.com/chenhufei/plugin-post-signature/issues
+      url: "https://gitee.com/nucma/plugin-post-signature/blob/main/LICENSE"
+  homepage: https://gitee.com/nucma/plugin-post-signature
+  repo: https://gitee.com/nucma/plugin-post-signature
+  issues: https://gitee.com/nucma/plugin-post-signature/issues
   enabled: true
