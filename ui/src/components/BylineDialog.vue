@@ -5,6 +5,7 @@ import { coreApiClient } from "@halo-dev/api-client";
 import type { ListedPost } from "@halo-dev/api-client";
 
 const BYLINE_KEY = "nucma.cn/author";
+const BYLINE_MAX_LENGTH = 40;
 
 const props = defineProps<{
   post: ListedPost;
@@ -32,6 +33,14 @@ async function submit() {
   const postName = props.post.post.metadata.name as string;
   const value = name.value.trim();
   saving.value = true;
+
+  // 长度校验不依赖前端 maxlength：直接改 DOM 或走后端调用也能拦住超长署名，
+  // 避免超长文字把卡片/分享海报排版撑爆。
+  if (value.length > BYLINE_MAX_LENGTH) {
+    Toast.error(`署名不能超过 ${BYLINE_MAX_LENGTH} 个字`);
+    saving.value = false;
+    return;
+  }
 
   try {
     const { data } = await coreApiClient.content.post.getPost({ name: postName });
@@ -63,10 +72,22 @@ async function submit() {
     close();
   } catch (error) {
     console.error("设置署名失败", error);
-    Toast.error("保存失败，请稍后重试");
+    // 区分乐观锁冲突：文章在弹窗打开期间被别处改过时，Halo 返回 409，
+    // 此时笼统提示会让人误以为是自己网络问题，明确告知「刚被修改」更可操作。
+    if (isConflictError(error)) {
+      Toast.error("这篇文章刚被修改过，请关闭弹窗重新打开后再试");
+    } else {
+      Toast.error("保存失败，请稍后重试");
+    }
   } finally {
     saving.value = false;
   }
+}
+
+function isConflictError(error: unknown): boolean {
+  // Halo 乐观锁冲突返回 409，axios 错误里 status 挂在 response 上。
+  const err = error as { response?: { status?: number } };
+  return err?.response?.status === 409;
 }
 </script>
 
@@ -87,7 +108,7 @@ async function submit() {
         v-model="name"
         class="byline-dialog__input"
         type="text"
-        maxlength="40"
+        :maxlength="BYLINE_MAX_LENGTH"
         placeholder="例如：联盟编辑部 / 校园观察员"
         @keyup.enter="submit"
       />
