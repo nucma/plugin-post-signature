@@ -30,12 +30,18 @@ function close() {
 }
 
 async function submit() {
-  const postName = props.post.post.metadata.name as string;
+  const postName = props.post.post.metadata.name;
+  if (!postName) {
+    Toast.error("无法获取文章标识，请关闭后重试");
+    return;
+  }
   const value = name.value.trim();
   saving.value = true;
 
-  // 长度校验不依赖前端 maxlength：直接改 DOM 或走后端调用也能拦住超长署名，
-  // 避免超长文字把卡片/分享海报排版撑爆。
+  // 长度校验仅在前端：input 的 maxlength 拦正常输入，这里再兜一次「直接改 DOM」
+  // 等绕过输入框的场景。注意这层不是安全边界——署名走的是 coreApiClient 直接写
+  // metadata annotation，若绕过前端调用同一 API，仍能写入超长署名。真正的收敛
+  // 边界应落在主题渲染侧（展示时截断），此处只做交互层防呆。
   if (value.length > BYLINE_MAX_LENGTH) {
     Toast.error(`署名不能超过 ${BYLINE_MAX_LENGTH} 个字`);
     saving.value = false;

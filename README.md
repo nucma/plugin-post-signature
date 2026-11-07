@@ -1,13 +1,28 @@
 # plugin-post-signature
 
-Halo 控制台插件：在文章列表里给每篇文章设置自定义署名，不绑定注册用户。
+Halo 插件：**文章自定义署名**（不绑定注册用户）+ **全网划线**（跨设备共享正文划线）。
 
-## 它解决什么
+## 能力一：文章自定义署名
+
+在文章列表里给每篇文章设置自定义署名，不绑定注册用户。
 
 Halo 的「作者」字段（`spec.owner`）只能选注册用户。想让每篇文章署名不同、又不想为每个作者建账号时，
 可以在文章元数据里写 `nucma.cn/author`，但入口藏在「文章设置 → 元数据 → 查看更多 → 添加」里，每篇都要重复填键值对。
 
 这个插件把入口搬到文章列表：点行尾「…」→「设置署名」→ 填文字 → 保存。
+
+## 能力二：全网划线（0.0.3 起）
+
+提供匿名公开 API，让主题把读者在正文里划的句子持久化到后端，不同浏览器 / 设备都能看到别人划过的句子（相同文本合并计数）。
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/plugins/PluginPostSignature/highlights?postName=X` | 查询某篇全部划线 |
+| POST | `/plugins/PluginPostSignature/highlights` | 提交划线（`{postName, text, start, end, sign}`，相同 text 合并计数） |
+| POST | `/plugins/PluginPostSignature/highlights/cancel` | 取消自己那份（`{name, sign}`，计数减到 0 删记录） |
+
+数据存为 Highlight 扩展（`signature.plugin.halo.run/v1alpha1`），写接口匿名但有输入边界防御（文本 ≤ 4000 等）。
+
 
 ## 使用
 
@@ -30,7 +45,10 @@ Halo 的「作者」字段（`spec.owner`）只能选注册用户。想让每篇
 
 ## 结构
 
-- 后端只有入口 `src/main/java/run/halo/signature/PostSignaturePlugin.java`，无数据表、无自定义 API。
+- 署名入口 `src/main/java/run/halo/signature/PostSignaturePlugin.java`：注册 Highlight 扩展 + 索引。
+- 划线 CRD `src/main/java/run/halo/signature/Highlight.java`（`signature.plugin.halo.run/v1alpha1`）。
+- 划线公开 API `src/main/java/run/halo/signature/HighlightsEndpoint.java`（`CustomEndpoint`）。
+- 匿名授权 `src/main/resources/extensions/roleTemplate.yaml`。
 - `src/main/resources/plugin.yaml` 声明插件名与版本。
 - 控制台扩展：`ui/src/index.ts` 注册 `post:list-item:operation:create`，给文章列表每行加「设置署名」操作项；
   `ui/src/components/BylineDialog.vue` 是弹窗（输入框 `#byline-input`），保存时写注解、留空则删注解。
