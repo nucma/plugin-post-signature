@@ -10,8 +10,6 @@ import io.github.resilience4j.ratelimiter.RequestNotPermitted;
 import io.github.resilience4j.reactor.ratelimiter.operator.RateLimiterOperator;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.Comparator;
-import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -36,13 +34,16 @@ import run.halo.app.plugin.ApiVersion;
  * 投稿公开 API：无需登录。
  *
  * <ul>
- *   <li>{@code POST /plugins/PluginPostSignature/submissions} 提交一篇投稿；</li>
- *   <li>{@code GET /plugins/PluginPostSignature/submissions} 查询投稿列表（后台管理用）。</li>
+ *   <li>{@code POST /plugins/PluginPostSignature/submissions} 提交一篇投稿。</li>
  * </ul>
+ *
+ * <p>只暴露提交这一个动作。查询走 CRD 域（后台 UI），驳回走
+ * {@link SubmissionAdminEndpoint}——公开端点不开读取口，避免待审稿件
+ * （含投稿人联系方式）被匿名拉取。</p>
  *
  * <p>提交成功后通过 {@link SubmissionMailNotifier} 把邮件通知投递到站点收稿邮箱
  * {@code support@nucma.cn}。邮件投递失败不影响投稿入库——只记录日志，避免因为
- * SMTP 抖动丢掉访客稿件。
+ * SMTP 抖动丢掉访客稿件。</p>
  *
  * @since 0.0.3
  */
@@ -76,14 +77,6 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
             .POST("/plugins/PluginPostSignature/submissions", this::createSubmission,
                 builder -> builder.operationId("CreateSubmission")
                     .description("Submit an article (public, no auth)")
-                    .tag(tag))
-            .GET("/plugins/PluginPostSignature/submissions", this::listSubmissions,
-                builder -> builder.operationId("ListSubmissions")
-                    .description("List submitted articles (admin)")
-                    .tag(tag))
-            .POST("/plugins/PluginPostSignature/submissions/{name}/reject", this::rejectSubmission,
-                builder -> builder.operationId("RejectSubmission")
-                    .description("Reject a submission and notify the author by email (admin)")
                     .tag(tag))
             .build();
     }
@@ -135,66 +128,8 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
                 : Mono.error(new IllegalArgumentException("该邮箱已提交过投稿，请等待处理或更换邮箱")));
     }
 
-    private Mono<ServerResponse> listSubmissions(ServerRequest request) {
-        var listOptions = ListOptions.builder()
-            .andQuery(equal("spec.status", "PENDING"))
-            .build();
-        return client.listAll(Submission.class, listOptions, null)
-            .collectList()
-            .map(list -> list.stream()
-                .sorted(Comparator.comparing(
-                    (Submission s) -> s.getMetadata().getCreationTimestamp() == null
-                        ? Instant.EPOCH : s.getMetadata().getCreationTimestamp())
-                    .reversed())
-                .map(SubmissionPublicEndpoint::toView)
-                .toList())
-            .flatMap(items -> ServerResponse.ok().bodyValue(items))
-            .onErrorResume(error -> {
-                log.error("查询投稿失败", error);
-                return ServerResponse.status(500)
-                    .bodyValue(new ErrorResponse("查询投稿失败，请稍后重试"));
-            });
-    }
-
     private static final java.util.regex.Pattern EMAIL_PATTERN =
         java.util.regex.Pattern.compile("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$");
-
-    /**
-     * 驳回投稿：状态置 REJECTED，并给投稿人填写的邮箱发驳回通知。
-     */
-    private Mono<ServerResponse> rejectSubmission(ServerRequest request) {
-        var name = request.pathVariable("name");
-        return request.bodyToMono(RejectRequest.class)
-            .defaultIfEmpty(new RejectRequest(null))
-            .flatMap(body -> client.fetch(Submission.class, name)
-                .switchIfEmpty(Mono.error(new IllegalArgumentException("投稿不存在或已被删除")))
-                .flatMap(submission -> {
-                    var spec = submission.getSpec();
-                    if (spec == null) {
-                        return Mono.error(new IllegalArgumentException("投稿数据异常"));
-                    }
-                    spec.setStatus("REJECTED");
-                    return client.update(submission)
-                        .flatMap(updated -> mailNotifier
-                            .notifyRejectedAsync(updated, body == null ? null : body.reason())
-                            .thenReturn(updated));
-                }))
-            .map(SubmissionPublicEndpoint::toView)
-            .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
-                .bodyValue(view))
-            .onErrorResume(IllegalArgumentException.class, e -> ServerResponse.badRequest()
-                .contentType(MediaType.APPLICATION_JSON)
-                .bodyValue(new ErrorResponse(e.getMessage())))
-            .onErrorResume(error -> {
-                log.error("驳回投稿失败", error);
-                return ServerResponse.status(500)
-                    .contentType(MediaType.APPLICATION_JSON)
-                    .bodyValue(new ErrorResponse("驳回失败，请稍后重试"));
-            });
-    }
-
-    /** 驳回请求体。 */
-    public record RejectRequest(String reason) {}
 
     private Mono<SubmissionRequest> validate(SubmissionRequest body) {
         var title = StringUtils.trimToNull(body.title());
