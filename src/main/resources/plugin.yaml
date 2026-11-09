@@ -3,7 +3,7 @@ kind: Plugin
 metadata:
   name: PluginPostSignature
 spec:
-  version: 0.0.4
+  version: 0.0.5
   requires: ">=2.27.0"
   author:
     name: chenhufei
