@@ -5,6 +5,7 @@ import { coreApiClient } from "@halo-dev/api-client";
 import type { ListedPost } from "@halo-dev/api-client";
 
 const BYLINE_KEY = "nucma.cn/author";
+const BYLINE_MAX_LENGTH = 40;
 
 const props = defineProps<{
   post: ListedPost;
@@ -29,9 +30,23 @@ function close() {
 }
 
 async function submit() {
-  const postName = props.post.post.metadata.name as string;
+  const postName = props.post.post.metadata.name;
+  if (!postName) {
+    Toast.error("无法获取文章标识，请关闭后重试");
+    return;
+  }
   const value = name.value.trim();
   saving.value = true;
+
+  // 长度校验仅在前端：input 的 maxlength 拦正常输入，这里再兜一次「直接改 DOM」
+  // 等绕过输入框的场景。注意这层不是安全边界——署名走的是 coreApiClient 直接写
+  // metadata annotation，若绕过前端调用同一 API，仍能写入超长署名。真正的收敛
+  // 边界应落在主题渲染侧（展示时截断），此处只做交互层防呆。
+  if (value.length > BYLINE_MAX_LENGTH) {
+    Toast.error(`署名不能超过 ${BYLINE_MAX_LENGTH} 个字`);
+    saving.value = false;
+    return;
+  }
 
   try {
     const { data } = await coreApiClient.content.post.getPost({ name: postName });
@@ -63,10 +78,22 @@ async function submit() {
     close();
   } catch (error) {
     console.error("设置署名失败", error);
-    Toast.error("保存失败，请稍后重试");
+    // 区分乐观锁冲突：文章在弹窗打开期间被别处改过时，Halo 返回 409，
+    // 此时笼统提示会让人误以为是自己网络问题，明确告知「刚被修改」更可操作。
+    if (isConflictError(error)) {
+      Toast.error("这篇文章刚被修改过，请关闭弹窗重新打开后再试");
+    } else {
+      Toast.error("保存失败，请稍后重试");
+    }
   } finally {
     saving.value = false;
   }
+}
+
+function isConflictError(error: unknown): boolean {
+  // Halo 乐观锁冲突返回 409，axios 错误里 status 挂在 response 上。
+  const err = error as { response?: { status?: number } };
+  return err?.response?.status === 409;
 }
 </script>
 
@@ -87,7 +114,7 @@ async function submit() {
         v-model="name"
         class="byline-dialog__input"
         type="text"
-        maxlength="40"
+        :maxlength="BYLINE_MAX_LENGTH"
         placeholder="例如：联盟编辑部 / 校园观察员"
         @keyup.enter="submit"
       />

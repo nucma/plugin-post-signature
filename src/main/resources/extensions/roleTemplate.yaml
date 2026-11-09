@@ -1,0 +1,24 @@
+apiVersion: v1alpha1
+kind: Role
+metadata:
+  name: role-template-post-signature-anonymous
+  labels:
+    halo.run/hidden: "true"
+    halo.run/role-template: "true"
+    rbac.authorization.halo.run/aggregate-to-anonymous: "true"
+  annotations:
+    rbac.authorization.halo.run/module: "文章署名"
+    rbac.authorization.halo.run/display-name: "文章署名公开访问"
+rules:
+  # 全网划线 API（游客可读可写）：
+  # GET  /plugins/PluginPostSignature/highlights -> resource=plugins/highlights, verb=get
+  # POST /plugins/PluginPostSignature/highlights        -> resource=plugins/highlights, verb=create
+  # POST /plugins/PluginPostSignature/highlights/cancel -> subresource=highlights/cancel, verb=create
+  - apiGroups: [ "api.plugin.halo.run" ]
+    resources: [ "plugins/highlights" ]
+    resourceNames: [ "PluginPostSignature" ]
+    verbs: [ "get", "create" ]
+  - apiGroups: [ "api.plugin.halo.run" ]
+    resources: [ "plugins/highlights/cancel" ]
+    resourceNames: [ "PluginPostSignature" ]
+    verbs: [ "create" ]

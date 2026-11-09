@@ -2,22 +2,59 @@ package run.halo.signature;
 
 import org.springframework.stereotype.Component;
 
+import run.halo.app.extension.Scheme;
+import run.halo.app.extension.SchemeManager;
+import run.halo.app.extension.index.IndexSpecs;
 import run.halo.app.plugin.BasePlugin;
 import run.halo.app.plugin.PluginContext;
 
 /**
  * 文章署名插件。
  *
- * <p>只提供控制台扩展：在文章列表的操作菜单里加「设置署名」，
- * 把填写的文字写进该文章的元数据 nucma.cn/author。主题侧读取这个键，
- * 因此每篇文章可以有各自的署名，且不需要绑定注册用户。
+ * <p>提供两件事：
+ * <ol>
+ *   <li>控制台扩展：在文章列表操作菜单加「设置署名」，写入文章元数据
+ *       {@code nucma.cn/author}，主题侧读取该键展示，不绑定注册用户。</li>
+ *   <li>全网划线 API：{@link HighlightsEndpoint} 暴露 {@code /highlights}
+ *       端点，承接主题 {@code highlight.js} 提交的划线并跨端合并计数。</li>
+ * </ol>
  *
  * @since 0.0.1
  */
 @Component
 public class PostSignaturePlugin extends BasePlugin {
 
-    public PostSignaturePlugin(PluginContext pluginContext) {
+    private final SchemeManager schemeManager;
+
+    public PostSignaturePlugin(PluginContext pluginContext, SchemeManager schemeManager) {
         super(pluginContext);
+        this.schemeManager = schemeManager;
+    }
+
+    @Override
+    public void start() {
+        // 划线按 postName + text 建索引：查询某篇、以及「相同文本合并」都依赖这两列，
+        // 否则每次都要全表读进内存 filter，划线多了会越来越慢。
+        schemeManager.register(Highlight.class, indexSpecs -> {
+            indexSpecs.add(IndexSpecs.<Highlight, String>single("spec.postName", String.class)
+                .indexFunc(highlight -> highlight.getSpec() == null
+                    ? null : trimToNull(highlight.getSpec().getPostName())));
+            indexSpecs.add(IndexSpecs.<Highlight, String>single("spec.text", String.class)
+                .indexFunc(highlight -> highlight.getSpec() == null
+                    ? null : trimToNull(highlight.getSpec().getText())));
+        });
+    }
+
+    private static String trimToNull(String value) {
+        if (value == null) {
+            return null;
+        }
+        var trimmed = value.trim();
+        return trimmed.isEmpty() ? null : trimmed;
+    }
+
+    @Override
+    public void stop() {
+        schemeManager.unregister(Scheme.buildFromType(Highlight.class));
     }
 }

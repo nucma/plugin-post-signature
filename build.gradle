@@ -1,11 +1,12 @@
 plugins {
     id "com.github.node-gradle.node" version "7.1.0"
     id "run.halo.plugin.devtools" version "0.6.2"
+    id "io.freefair.lombok" version "9.1.0"
     id 'java'
 }
 
 group 'run.halo.signature'
-version '0.0.1'
+version '0.0.4'
 
 repositories {
     maven { url 'https://maven.aliyun.com/repository/public' }
