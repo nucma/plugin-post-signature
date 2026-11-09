@@ -1,0 +1,66 @@
+apiVersion: notification.halo.run/v1alpha1
+kind: NotificationTemplate
+metadata:
+  name: template-submission-new
+spec:
+  reasonSelector:
+    reasonType: submission-new
+    language: default
+  template:
+    title: "新的投稿：[(${title})]"
+    rawBody: |
+      收到一篇新投稿：
+      标题：[(${title})]
+      署名：[(${author})]
+      联系方式：[(${contact})]
+      正文：
+      [(${content})]
+      后台查看：[(${manageUrl})]
+    htmlBody: |
+      <div style="max-width:640px;margin:0 auto;color:#172033;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Microsoft YaHei',sans-serif;line-height:1.7;">
+        <div style="border:1px solid #e5e7eb;border-radius:8px;overflow:hidden;background:#fff;">
+          <div style="padding:22px 24px;background:#f8fafc;border-bottom:1px solid #e5e7eb;">
+            <div style="font-size:13px;color:#64748b;">NUCMA 投稿</div>
+            <h2 style="margin:4px 0 0;font-size:20px;color:#111827;">收到一篇新投稿</h2>
+          </div>
+          <div style="padding:22px 24px;">
+            <table role="presentation" style="width:100%;border-collapse:collapse;font-size:14px;">
+              <tr><td style="width:84px;padding:8px 0;color:#64748b;vertical-align:top;">标题</td><td style="padding:8px 0;font-weight:600;" th:text="${title}"></td></tr>
+              <tr th:if="${author != null and author != ''}"><td style="padding:8px 0;color:#64748b;">署名</td><td style="padding:8px 0;" th:text="${author}"></td></tr>
+              <tr th:if="${contact != null and contact != ''}"><td style="padding:8px 0;color:#64748b;">联系方式</td><td style="padding:8px 0;word-break:break-all;" th:text="${contact}"></td></tr>
+              <tr><td style="padding:8px 0;color:#64748b;vertical-align:top;">正文</td><td style="padding:8px 0;white-space:pre-wrap;" th:text="${content}"></td></tr>
+            </table>
+            <p style="margin:20px 0 0;"><a th:href="${manageUrl}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:9px 16px;border-radius:6px;background:#dd3333;color:#fff;text-decoration:none;font-weight:600;">前往后台查看</a></p>
+          </div>
+        </div>
+      </div>
+---
+apiVersion: notification.halo.run/v1alpha1
+kind: NotificationTemplate
+metadata:
+  name: template-submission-rejected
+spec:
+  reasonSelector:
+    reasonType: submission-rejected
+    language: default
+  template:
+    title: "投稿结果通知：稿件未能采用"
+    rawBody: |
+      感谢你向全国高校自媒体联盟（NUCMA）投稿。
+      很抱歉，你的稿件「[(${title})]」暂时未能被采用。
+      [(${reason})]
+      如有疑问，可通过 support@nucma.cn 与我们联系。
+    htmlBody: |
+      <div style="max-width:640px;margin:0 auto;color:#172033;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Microsoft YaHei',sans-serif;line-height:1.7;">
+        <div style="border:1px solid #e5e7eb;border-radius:8px;overflow:hidden;background:#fff;">
+          <div style="padding:22px 24px;background:#f8fafc;border-bottom:1px solid #e5e7eb;">
+            <div style="font-size:13px;color:#64748b;">全国高校自媒体联盟（NUCMA）</div>
+            <h2 style="margin:4px 0 0;font-size:20px;color:#111827;">投稿结果通知</h2>
+          </div>
+          <div style="padding:22px 24px;">
+            <p style="margin:0 0 12px;">感谢你的投稿。很抱歉，稿件「<strong th:text="${title}"></strong>」暂时未能被采用。</p>
+            <p th:if="${reason != null and reason != ''}" style="margin:0 0 12px;padding:12px;background:#f9fafb;border-radius:6px;" th:text="${reason}"></p>
+            <p style="margin:0;color:#64748b;font-size:13px;">如有疑问，可通过 support@nucma.cn 与我们联系。</p>
+          </div>
+        </div>
+      </div>

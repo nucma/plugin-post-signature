@@ -1,0 +1,42 @@
+apiVersion: notification.halo.run/v1alpha1
+kind: ReasonType
+metadata:
+  name: submission-new
+spec:
+  displayName: "新投稿通知"
+  description: "有访客提交新投稿时通知收稿邮箱"
+  properties:
+    - name: title
+      type: string
+      description: "稿件标题"
+    - name: author
+      type: string
+      optional: true
+      description: "投稿人署名"
+    - name: contact
+      type: string
+      optional: true
+      description: "联系方式"
+    - name: content
+      type: string
+      description: "正文内容"
+    - name: manageUrl
+      type: string
+      description: "后台管理链接"
+---
+apiVersion: notification.halo.run/v1alpha1
+kind: ReasonType
+metadata:
+  name: submission-rejected
+spec:
+  displayName: "投稿驳回通知"
+  description: "管理员驳回投稿时通知投稿人"
+  properties:
+    - name: title
+      type: string
+      description: "稿件标题"
+    - name: reason
+      type: string
+      optional: true
+      description: "驳回原因"
+

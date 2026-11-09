@@ -22,3 +22,50 @@ rules:
     resources: [ "plugins/highlights/cancel" ]
     resourceNames: [ "PluginPostSignature" ]
     verbs: [ "create" ]
+  # 投稿提交 API（游客可提交）：
+  # POST /plugins/PluginPostSignature/submissions -> resource=plugins/submissions, verb=create
+  - apiGroups: [ "api.plugin.halo.run" ]
+    resources: [ "plugins/submissions" ]
+    resourceNames: [ "PluginPostSignature" ]
+    verbs: [ "create" ]
+---
+apiVersion: v1alpha1
+kind: Role
+metadata:
+  name: role-template-signature-submission-view
+  labels:
+    halo.run/role-template: "true"
+  annotations:
+    rbac.authorization.halo.run/module: "文章署名"
+    rbac.authorization.halo.run/display-name: "投稿查看"
+    rbac.authorization.halo.run/ui-permissions: |
+      ["plugin:signature:submission:view"]
+rules:
+  # 投稿实体标准 CRUD 读取（后台「投稿管理」列表与详情）
+  - apiGroups: [ "signature.plugin.halo.run" ]
+    resources: [ "submissions" ]
+    verbs: [ "get", "list" ]
+---
+apiVersion: v1alpha1
+kind: Role
+metadata:
+  name: role-template-signature-submission-manage
+  labels:
+    halo.run/role-template: "true"
+  annotations:
+    rbac.authorization.halo.run/module: "文章署名"
+    rbac.authorization.halo.run/display-name: "投稿管理"
+    rbac.authorization.halo.run/ui-permissions: |
+      ["plugin:signature:submission:manage"]
+    rbac.authorization.halo.run/dependencies: |
+      ["role-template-signature-submission-view"]
+rules:
+  # 投稿实体写操作（删除、标记已处理）
+  - apiGroups: [ "signature.plugin.halo.run" ]
+    resources: [ "submissions" ]
+    verbs: [ "update", "delete", "deletecollection" ]
+  # 驳回端点：POST /plugins/PluginPostSignature/submissions/{name}/reject
+  - apiGroups: [ "api.plugin.halo.run" ]
+    resources: [ "plugins/submissions/reject" ]
+    resourceNames: [ "PluginPostSignature" ]
+    verbs: [ "create" ]

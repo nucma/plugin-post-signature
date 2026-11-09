@@ -17,6 +17,8 @@ import run.halo.app.plugin.PluginContext;
  *       {@code nucma.cn/author}，主题侧读取该键展示，不绑定注册用户。</li>
  *   <li>全网划线 API：{@link HighlightsEndpoint} 暴露 {@code /highlights}
  *       端点，承接主题 {@code highlight.js} 提交的划线并跨端合并计数。</li>
+ *   <li>投稿：{@link Submission} 扩展实体 + 公开提交 API + {@code /submit} 前台路由，
+ *       访客可在线投稿，投稿落库并邮件通知收稿邮箱。</li>
  * </ol>
  *
  * @since 0.0.1
@@ -43,6 +45,19 @@ public class PostSignaturePlugin extends BasePlugin {
                 .indexFunc(highlight -> highlight.getSpec() == null
                     ? null : trimToNull(highlight.getSpec().getText())));
         });
+        // 投稿按 status / source / contact 建索引：后台按状态筛选、按来源过滤、
+        // 以及「同一邮箱 PENDING 去重」都依赖这几列。
+        schemeManager.register(Submission.class, indexSpecs -> {
+            indexSpecs.add(IndexSpecs.<Submission, String>single("spec.status", String.class)
+                .indexFunc(submission -> submission.getSpec() == null
+                    ? null : trimToNull(submission.getSpec().getStatus())));
+            indexSpecs.add(IndexSpecs.<Submission, String>single("spec.source", String.class)
+                .indexFunc(submission -> submission.getSpec() == null
+                    ? null : trimToNull(submission.getSpec().getSource())));
+            indexSpecs.add(IndexSpecs.<Submission, String>single("spec.contact", String.class)
+                .indexFunc(submission -> submission.getSpec() == null
+                    ? null : trimToNull(submission.getSpec().getContact())));
+        });
     }
 
     private static String trimToNull(String value) {
@@ -56,5 +71,6 @@ public class PostSignaturePlugin extends BasePlugin {
     @Override
     public void stop() {
         schemeManager.unregister(Scheme.buildFromType(Highlight.class));
+        schemeManager.unregister(Scheme.buildFromType(Submission.class));
     }
 }

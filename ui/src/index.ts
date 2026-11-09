@@ -4,6 +4,7 @@ import type { ListedPost } from "@halo-dev/api-client";
 import type { OperationItem } from "@halo-dev/ui-shared";
 import { createApp, markRaw } from "vue";
 import BylineDialog from "./components/BylineDialog.vue";
+import SubmissionSendIcon from "./components/SubmissionSendIcon";
 
 /**
  * 在文章列表的操作菜单里打开「设置署名」弹窗。
@@ -31,6 +32,27 @@ function openBylineDialog(post: ListedPost) {
 }
 
 export default definePlugin({
+  routes: [
+    {
+      parentName: "Root",
+      route: {
+        path: "/submissions",
+        name: "Submissions",
+        component: () => import("./views/SubmissionList.vue"),
+        meta: {
+          permissions: ["plugin:signature:submission:view"],
+          title: "投稿管理",
+          menu: {
+            name: "投稿管理",
+            group: "content",
+            icon: markRaw(SubmissionSendIcon),
+            priority: 32,
+            mobile: true,
+          },
+        },
+      },
+    },
+  ],
   extensionPoints: {
     "post:list-item:operation:create": (): OperationItem<ListedPost>[] => {
       return [
