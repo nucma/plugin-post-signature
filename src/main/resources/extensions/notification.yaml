@@ -23,6 +23,9 @@ spec:
     - name: manageUrl
       type: string
       description: "后台管理链接"
+    - name: receiptEmail
+      type: string
+      description: "收件邮箱（订阅表达式按它匹配，模板可不用）"
 ---
 apiVersion: notification.halo.run/v1alpha1
 kind: ReasonType
@@ -39,4 +42,7 @@ spec:
       type: string
       optional: true
       description: "驳回原因"
+    - name: receiptEmail
+      type: string
+      description: "收件邮箱（订阅表达式按它匹配，模板可不用）"
 

@@ -4,6 +4,24 @@
 
 ---
 
+## [0.0.5] - 2026-11-10
+
+*影响面：投稿邮件通知（新稿提醒 + 驳回通知）。投稿入库、划线、署名逻辑不变。*
+
+### 修复（小）
+
+- **投稿不发邮件**：`SubmissionMailNotifier` 原来只 `emit` 不 `subscribe`。Halo 通知中心是**按订阅关系投递**的——没有 Subscription 就没有收件人，Reason 建出来后被 GC 回收，一封邮件都发不出。现在每次投递前先 `notificationCenter.subscribe(subscriber, interestReason)` 再 emit（与 plugin-members 同一套做法，顺序不能反）。
+- **收件人改用独立属性匹配**：订阅表达式从「拿投稿人填的 contact 凑」改为 `props.receiptEmail == '<收件邮箱>'`，收稿邮箱固定 `support@nucma.cn`，不会被投稿人数据带偏；驳回通知的 `receiptEmail` 取投稿人邮箱。`notification.yaml` 两个 ReasonType 均补声明该属性。
+- **通知不再挡住请求**：原来 `notifyAsync` 在 `boundedElastic` 里 `block()` 且被接口 `flatMap` 等待，SMTP 慢时访客要等；改为纯响应式链 + 10 秒超时，接口侧 fire-and-forget，投稿与驳回都立刻返回。
+
+### 实测（本地 2.27.1）
+
+- 提交 → `Subscription anonymousUser#support@nucma.cn / submission-new / props.receiptEmail == 'support@nucma.cn'`，同秒 `NotificationTrigger` 打印 `Notification sent`。
+- 驳回 → `Subscription anonymousUser#<投稿人邮箱> / submission-rejected`，同样派发成功。
+- ⚠️ 本地未配 SMTP，故只能验到「派发」；线上要真收到信，后台「通知 → 邮件通知」必须开启并配好 SMTP。
+
+---
+
 ## [0.0.4] - 2026-11-08
 
 *影响面：公开划线写接口的防滥用与并发正确性。均为审查报告（2026-11-08）整改。*

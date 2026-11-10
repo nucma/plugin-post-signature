@@ -100,8 +100,12 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
             .flatMap(this::validate)
             .flatMap(body -> ensureNotDuplicate(body).thenReturn(body))
             .flatMap(body -> client.create(toEntity(body, ipOf(request))))
-            .flatMap(created -> mailNotifier.notifyAsync(created)
-                .thenReturn(created))
+            /* 邮件通知不能挡住访客提交：subscribe+emit 走 boundedElastic，这里只发起不等结果。
+               失败已在 notifier 内部吞掉记日志，投稿照常入库。 */
+            .flatMap(created -> {
+                mailNotifier.notifyAsync(created).subscribe();
+                return Mono.just(created);
+            })
             .map(SubmissionPublicEndpoint::toView)
             .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(view))
@@ -175,9 +179,12 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
                     }
                     spec.setStatus("REJECTED");
                     return client.update(submission)
-                        .flatMap(updated -> mailNotifier
-                            .notifyRejectedAsync(updated, body == null ? null : body.reason())
-                            .thenReturn(updated));
+                        .flatMap(updated -> {
+                            // 同上：通知后台发，后台点「驳回」不用等 SMTP
+                            mailNotifier.notifyRejectedAsync(updated,
+                                body == null ? null : body.reason()).subscribe();
+                            return Mono.just(updated);
+                        });
                 }))
             .map(SubmissionPublicEndpoint::toView)
             .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
