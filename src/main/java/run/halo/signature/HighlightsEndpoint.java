@@ -3,15 +3,20 @@ package run.halo.signature;
 import static org.springdoc.core.fn.builders.apiresponse.Builder.responseBuilder;
 import static org.springdoc.webflux.core.fn.SpringdocRouteBuilder.route;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Comparator;
+import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.UnaryOperator;
 
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.Sort;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -28,11 +33,13 @@ import io.github.resilience4j.reactor.ratelimiter.operator.RateLimiterOperator;
 import jakarta.annotation.PreDestroy;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.util.retry.Retry;
 import run.halo.app.core.extension.endpoint.CustomEndpoint;
 import run.halo.app.extension.GroupVersion;
 import run.halo.app.extension.ListOptions;
+import run.halo.app.extension.Metadata;
 import run.halo.app.extension.ReactiveExtensionClient;
 import run.halo.app.extension.index.query.QueryFactory;
 import run.halo.app.extension.router.selector.FieldSelector;
@@ -81,6 +88,9 @@ public class HighlightsEndpoint implements CustomEndpoint {
     private static final int LIMITER_PRUNE_THRESHOLD = 500;
     /** 闲置超过这个毫秒数的单 IP 限流器会被清理。 */
     private static final long LIMITER_IDLE_MS = Duration.ofMinutes(10).toMillis();
+    /** find-or-create 撞创建冲突后的重试次数与间隔（冲突后重查复用已有记录）。 */
+    private static final int CREATE_CONFLICT_RETRIES = 2;
+    private static final Duration CREATE_CONFLICT_BACKOFF = Duration.ofMillis(100);
 
     private static final RateLimiterConfig WRITE_IP_LIMITER_CONFIG = RateLimiterConfig.custom()
         .limitForPeriod(WRITE_LIMIT_PER_MINUTE)
@@ -146,7 +156,8 @@ public class HighlightsEndpoint implements CustomEndpoint {
             .doOnError(error -> log.error("查询划线失败 postName={}", postName, error));
     }
 
-    private Mono<ServerResponse> submitHighlight(ServerRequest request) {
+    // 包级可见（原 private）：仅供同包单测调用，公开路由与契约不变
+    Mono<ServerResponse> submitHighlight(ServerRequest request) {
         return request.bodyToMono(SubmitRequest.class)
             .flatMap(this::validateSubmit)
             .flatMap(req -> findOrCreate(req.postName, req.text)
@@ -165,7 +176,8 @@ public class HighlightsEndpoint implements CustomEndpoint {
             .onErrorResume(RequestNotPermitted.class, e -> tooManyRequests());
     }
 
-    private Mono<ServerResponse> cancelHighlight(ServerRequest request) {
+    // 包级可见（原 private）：仅供同包单测调用，公开路由与契约不变
+    Mono<ServerResponse> cancelHighlight(ServerRequest request) {
         return request.bodyToMono(CancelRequest.class)
             .flatMap(this::validateCancel)
             .flatMap(req -> client.fetch(Highlight.class, req.name)
@@ -180,11 +192,10 @@ public class HighlightsEndpoint implements CustomEndpoint {
                             })
                         .flatMap(updated -> {
                             var signers = updated.getSpec().getSigners();
-                            if (signers == null || signers.isEmpty()) {
-                                return client.delete(updated)
-                                    .thenReturn(Map.of("removed", true));
+                            if (signers != null && !signers.isEmpty()) {
+                                return Mono.just(Map.of("removed", false));
                             }
-                            return Mono.just(Map.of("removed", false));
+                            return deleteIfStillEmpty(updated);
                         });
                 })
                 .defaultIfEmpty(Map.of("removed", true)))
@@ -228,16 +239,7 @@ public class HighlightsEndpoint implements CustomEndpoint {
     }
 
     private static String clientIp(ServerRequest request) {
-        var forwarded = request.headers().firstHeader("X-Forwarded-For");
-        if (forwarded != null && !forwarded.isBlank()) {
-            int comma = forwarded.indexOf(',');
-            return (comma > 0 ? forwarded.substring(0, comma) : forwarded).trim();
-        }
-        var remoteAddress = request.exchange().getRequest().getRemoteAddress();
-        if (remoteAddress != null && remoteAddress.getAddress() != null) {
-            return remoteAddress.getAddress().getHostAddress();
-        }
-        return "unknown";
+        return ClientIpUtils.of(request);
     }
 
     private static Mono<ServerResponse> tooManyRequests() {
@@ -294,23 +296,69 @@ public class HighlightsEndpoint implements CustomEndpoint {
     /**
      * 按 postName + text 找已存在的划线；不存在则新建（带 name 生成）。
      * 走 {@code spec.postName}/{@code spec.text} 索引，不再全表扫描。
+     *
+     * <p>find-or-create 是幂等的：新建使用由 {@code postName + text} 派生的确定性 name，
+     * 并发首签时只有一个 create 能成功，其余撞存储唯一性冲突
+     * （{@link DataIntegrityViolationException}）后重查索引并复用对方已创建的记录，
+     * 不会产生重复划线（此前的随机 name 并发首签会各自建一条，计数被静默分裂）。
      */
     private Mono<Highlight> findOrCreate(String postName, String text) {
-        return client.listAll(Highlight.class, byPostAndText(postName, text), Sort.unsorted())
+        return findOrCreate(postName, text, CREATE_CONFLICT_RETRIES);
+    }
+
+    private Mono<Highlight> findOrCreate(String postName, String text, int remainingRetries) {
+        return findExisting(postName, text)
             .next()
-            .switchIfEmpty(Mono.defer(() -> {
-                var highlight = new Highlight();
-                var metadata = new run.halo.app.extension.Metadata();
-                metadata.setGenerateName("hl-");
-                highlight.setMetadata(metadata);
-                var spec = new Highlight.HighlightSpec();
-                spec.setPostName(postName);
-                spec.setText(text);
-                spec.setSigners(new LinkedHashSet<>());
-                spec.setCreatedAt(Instant.now().toString());
-                highlight.setSpec(spec);
-                return client.create(highlight);
-            }));
+            .switchIfEmpty(Mono.defer(() -> createNew(postName, text)
+                .onErrorResume(HighlightsEndpoint::isCreateConflict, error -> {
+                    if (remainingRetries <= 0) {
+                        return Mono.error(error);
+                    }
+                    // 冲突方刚创建的记录已随 create 事务写入索引，稍等后重查即可复用
+                    return Mono.delay(CREATE_CONFLICT_BACKOFF)
+                        .then(findOrCreate(postName, text, remainingRetries - 1));
+                })));
+    }
+
+    private Flux<Highlight> findExisting(String postName, String text) {
+        return client.listAll(Highlight.class, byPostAndText(postName, text), Sort.unsorted());
+    }
+
+    private Mono<Highlight> createNew(String postName, String text) {
+        var highlight = new Highlight();
+        var metadata = new Metadata();
+        // 确定性 name 是幂等的关键；绝不能再设 generateName——
+        // Halo 对「generateName 非空 + 唯一键冲突」会自动换随机名重试，那会重新制造重复记录。
+        metadata.setName(deterministicName(postName, text));
+        highlight.setMetadata(metadata);
+        var spec = new Highlight.HighlightSpec();
+        spec.setPostName(postName);
+        spec.setText(text);
+        spec.setSigners(new LinkedHashSet<>());
+        spec.setCreatedAt(Instant.now().toString());
+        highlight.setSpec(spec);
+        return client.create(highlight);
+    }
+
+    private static boolean isCreateConflict(Throwable error) {
+        return error instanceof DataIntegrityViolationException || isOptimisticLockFailure(error);
+    }
+
+    /**
+     * 由 {@code postName + '\0' + text} 派生确定的记录名（{@code hl-} + SHA-256 前 40 位 hex），
+     * 合法字符集、长度可控，且对不同文本碰撞概率可忽略。
+     */
+    private static String deterministicName(String postName, String text) {
+        try {
+            var digest = MessageDigest.getInstance("SHA-256");
+            digest.update(postName.getBytes(StandardCharsets.UTF_8));
+            digest.update((byte) 0);
+            digest.update(text.getBytes(StandardCharsets.UTF_8));
+            return "hl-" + HexFormat.of().formatHex(digest.digest()).substring(0, 40);
+        } catch (NoSuchAlgorithmException e) {
+            // SHA-256 是 JCA 规范要求每个 Java 平台必须提供的算法，不会发生
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
     }
 
     private void addSigner(Highlight.HighlightSpec spec, String sign) {
@@ -330,9 +378,12 @@ public class HighlightsEndpoint implements CustomEndpoint {
             throw new IllegalArgumentException("划线数据异常");
         }
         var signers = spec.getSigners();
-        if (signers != null) {
-            signers.remove(sign);
+        if (signers == null || !signers.contains(sign)) {
+            // 状态机守卫：最新状态里已没有该签名（已被并发取消或从未提交），
+            // 过期请求明确报错，而不是静默 no-op 后继续走删除、覆盖并发写入。
+            throw new IllegalArgumentException("该划线标识不存在或已取消");
         }
+        signers.remove(sign);
     }
 
     /**
@@ -346,6 +397,26 @@ public class HighlightsEndpoint implements CustomEndpoint {
                     return client.update(latest);
                 }))
             .retryWhen(Retry.backoff(3, Duration.ofMillis(100))
+                .filter(HighlightsEndpoint::isOptimisticLockFailure));
+    }
+
+    /**
+     * 清空后的记录删除是条件的：删除前重取最新状态，仅当 signers 仍为空才删。
+     * 直接拿更新后的快照删，会覆盖并发 {@code submit} 刚重新写入的签名。
+     * 记录已被并发请求删掉时视为已移除；乐观锁冲突重取重试。
+     */
+    private Mono<Map<String, Boolean>> deleteIfStillEmpty(Highlight updated) {
+        return Mono.defer(() -> client.fetch(Highlight.class, updated.getMetadata().getName())
+                .flatMap(latest -> {
+                    var signers = latest.getSpec() == null ? null : latest.getSpec().getSigners();
+                    if (signers != null && !signers.isEmpty()) {
+                        return Mono.just(Map.of("removed", false));
+                    }
+                    return client.delete(latest)
+                        .thenReturn(Map.of("removed", true));
+                })
+                .defaultIfEmpty(Map.of("removed", true)))
+            .retryWhen(Retry.backoff(2, Duration.ofMillis(100))
                 .filter(HighlightsEndpoint::isOptimisticLockFailure));
     }
 

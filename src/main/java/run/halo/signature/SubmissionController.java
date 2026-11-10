@@ -30,12 +30,20 @@ public class SubmissionController {
     static final String TEMPLATE_ID_VALUE = "plugin:PluginPostSignature:submit";
 
     private final TemplateNameResolver templateNameResolver;
+    private final SubmissionMailNotifier mailNotifier;
 
     @GetMapping
     public Mono<String> submit(Model model, ServerWebExchange exchange) {
         model.addAttribute("pluginName", "PluginPostSignature");
-        model.addAttribute("submitEmail", SubmissionMailNotifier.RECEIVE_EMAIL);
-        model.addAttribute(ModelConst.TEMPLATE_ID, TEMPLATE_ID_VALUE);
-        return templateNameResolver.resolveTemplateNameOrDefault(exchange, TEMPLATE_NAME);
+        // 收稿邮箱走后台设置（settings.yaml 可配），读取失败回退默认值。
+        return mailNotifier.receiveEmail()
+            .defaultIfEmpty(SubmissionMailNotifier.DEFAULT_RECEIVE_EMAIL)
+            .map(email -> {
+                model.addAttribute("submitEmail", email);
+                model.addAttribute(ModelConst.TEMPLATE_ID, TEMPLATE_ID_VALUE);
+                return templateNameResolver.resolveTemplateNameOrDefault(exchange,
+                    TEMPLATE_NAME);
+            })
+            .flatMap(mono -> mono);
     }
 }
