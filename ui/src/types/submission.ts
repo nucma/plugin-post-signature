@@ -5,6 +5,12 @@ export interface SubmissionSpec {
   author?: string;
   source?: string;
   status?: string;
+  /** 投稿类型：article / idea / link / resource，缺省 article（兼容旧数据）。 */
+  type?: string;
+  /** 相关链接：link / resource 类型的推荐地址。 */
+  url?: string;
+  /** 采纳后生成的文章名（Post metadata.name）。 */
+  postName?: string;
   ip?: string;
 }
 

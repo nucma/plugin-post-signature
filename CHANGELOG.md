@@ -4,6 +4,36 @@
 
 ---
 
+## [0.0.6] - 2026-11-09
+
+*影响面：投稿类型扩展与文章关联、采纳审核机制（自动建稿）、MCP 服务接入、审查整改。既有划线/署名契约不变；投稿接口新增 type/url 字段（向后兼容，缺省按 article 处理）。*
+
+### 新增（中）
+
+- **投稿类型**：`spec.type` 支持 `article`（文章）/ `idea`（想法）/ `link`（链接）/ `resource`（资源）四类，新增 `spec.url` 字段（link/resource 必填、必须 http(s)，长度上限 500）；后台详情弹窗展示类型与链接。
+- **采纳并生成草稿**：`POST /submissions/{name}/accept`（需 manage 权限）——校验 PENDING 状态 → 创建 Halo 文章（草稿、`sub-` 前缀 slug、署名注解 `nucma.cn/author` 与来源注解 `nucma.cn/from-submission`）→ 创建 base Snapshot（html 全文）→ 关联 post 与快照 → 状态置 APPROVED 并回填 `spec.postName`；纯文本正文按空行分段转义后包 `<p>` 入稿。重复采纳、非 PENDING 状态一律拒绝。
+- **采纳通知**：投稿被采纳时邮件通知投稿者（新增 `submission-accepted` ReasonType 与模板），受「通知投稿者」开关统一控制。
+- **插件设置**：新增 Setting/ConfigMap（`submission` 组：收稿邮箱、通知投稿者开关），收稿邮箱改为动态读取（原编译期常量）。
+- **MCP 服务接入**：注册 4 个 MCP 工具——`list_submissions`（摘要列表，不含正文）/ `get_submission`（全文）/ `reject_submission` / `accept_submission`，经 `console.api.mcp.halo.run/v1alpha1/tools` 目录暴露为 `PluginPostSignature__*`，权限绑定既有 role-template；依赖 `mcp-server?: ">=1.3.0 & <2.0.0"`，未装 MCP 插件时自动降级不注册。
+- **后台列表增强**：筛选与描述支持已采纳/草稿前缀，详情弹窗展示关联文章。
+
+### 修复（安全，审查整改）
+
+- **限流 IP 口径统一**（高）：公开提交的限流键由直连 IP 改为 `ClientIpUtils`（可信代理 + X-Forwarded-For 右值口径，与 members/link 两仓一致），修复反代场景全站共享限流桶的问题；`HighlightsEndpoint` 同步切换。
+- **驳回守卫**（中）：驳回接口加状态守卫（仅 PENDING 可驳）+ 驳回理由长度上限 500。
+- **限流器注册表泄漏**（高）：按 IP 注册的限流器无限增长，现加闲置清理（超过 500 条才触发、回收闲置 10 分钟以上的条目）。
+
+### 修复（功能）
+
+- **采纳链返回值修正**：`linkPostToSnapshot` 后返回文章名（原误返回快照名，导致 `postName` 回填错误、前端打开草稿 404）。QA 端到端 20 断言（类型校验/采纳链/驳回守卫/限流窗口）+ MCP 目录与 tools/call 实测全绿。
+
+### 修复（小）
+
+- **划线 find-or-create 幂等**（并发分裂）：并发首签同一 `postName + text` 时原用随机 name 各自 create 成功，划线记录被静默分裂计数。现新建改用由 `postName + '\0' + text` 派生的确定性 name（`hl-` + SHA-256 前 40 位 hex，且不设 `generateName`，避免 Halo 冲突时换随机名重试再造重复），create 撞唯一性冲突（`DataIntegrityViolationException`）后重查索引复用对方已建记录，不再重复创建；不引入任何锁。
+- **划线 cancel 竞态守卫**：过期 cancel（sign 已不在最新记录中）明确返回 400「该划线标识不存在或已取消」，不再静默 no-op 后继续删除；清空后的记录删除改为「删除前重取最新状态、仅当 signers 仍为空才删」，修复并发 submit 刚写入的签名被旧快照无条件 delete 覆盖的竞态。验证：`gradlew cleanTest test` 全绿（新增 6 个并发正确性单测）。
+
+---
+
 ## [0.0.5] - 2026-11-09
 
 *影响面：新增投稿系统（Submission）全链路；公开端点安全收口。既有划线/署名契约不变。*

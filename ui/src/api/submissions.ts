@@ -66,3 +66,19 @@ export async function rejectSubmission(
   );
   return data as Submission;
 }
+
+/**
+ * 采纳投稿：生成文章草稿并回填关联（spec.postName），通知投稿人。
+ */
+export async function acceptSubmission(name: string): Promise<{
+  name: string;
+  postName: string;
+  status: string;
+}> {
+  const { data } = await axiosInstance.post(
+    `${BASE_URL}/${name}/accept`,
+    {},
+    { headers: { "Content-Type": "application/json" } }
+  );
+  return data;
+}

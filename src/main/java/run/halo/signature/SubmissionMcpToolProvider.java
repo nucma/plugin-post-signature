@@ -1,0 +1,369 @@
+package run.halo.signature;
+
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
+
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.ReactiveSecurityContextHolder;
+import org.springframework.security.core.context.SecurityContext;
+
+import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
+import run.halo.app.core.user.service.RoleService;
+import run.halo.app.extension.ListOptions;
+import run.halo.app.extension.ReactiveExtensionClient;
+import run.halo.app.extension.index.query.Queries;
+import run.halo.mcpserver.api.McpToolAnnotations;
+import run.halo.mcpserver.api.McpToolDefinition;
+import run.halo.mcpserver.api.McpToolException;
+import run.halo.mcpserver.api.McpToolInvocation;
+import run.halo.mcpserver.api.McpToolProvider;
+import run.halo.mcpserver.api.McpToolResult;
+
+/**
+ * 投稿 MCP 工具：把投稿审核接入 MCP 服务，AI 助手可通过访问密钥代为
+ * 查稿、驳回、采纳（采纳会生成文章草稿）。
+ *
+ * <p>仅当 MCP Server 插件在场时注册（见 {@link SubmissionMcpConfiguration} 的
+ * {@code @ConditionalOnClass}），权限与后台「投稿管理」角色绑定——访问密钥的
+ * 工具白名单之外，还要有对应角色才能执行。</p>
+ *
+ * <p>工具集（全部走 CRD 域与管理端点同一套业务规则）：
+ * <ul>
+ *   <li>{@code list_submissions} 按状态列投稿摘要（不回正文，控制返回体积）。</li>
+ *   <li>{@code get_submission} 读一篇投稿全文。</li>
+ *   <li>{@code reject_submission} 驳回（带理由，会发邮件给投稿人）。</li>
+ *   <li>{@code accept_submission} 采纳（生成文章草稿并回填关联）。</li>
+ * </ul>
+ *
+ * @since 0.0.6
+ */
+public class SubmissionMcpToolProvider implements McpToolProvider {
+
+    static final String VIEW_ROLE = "role-template-signature-submission-view";
+    static final String MANAGE_ROLE = "role-template-signature-submission-manage";
+
+    static final List<String> STATUSES = List.of("PENDING", "APPROVED", "REJECTED", "DONE");
+
+    private final RoleService roleService;
+    private final ReactiveExtensionClient client;
+    private final SubmissionAcceptService acceptService;
+
+    public SubmissionMcpToolProvider(RoleService roleService,
+        ReactiveExtensionClient client, SubmissionAcceptService acceptService) {
+        this.roleService = roleService;
+        this.client = client;
+        this.acceptService = acceptService;
+    }
+
+    @Override
+    public Flux<McpToolDefinition> tools() {
+        return Flux.just(listSubmissionsTool(), getSubmissionTool(),
+            rejectSubmissionTool(), acceptSubmissionTool());
+    }
+
+    // ---------- 权限 ----------
+
+    Mono<Boolean> canView() {
+        return hasRole(VIEW_ROLE);
+    }
+
+    Mono<Boolean> canManage() {
+        return hasRole(MANAGE_ROLE);
+    }
+
+    Mono<Boolean> hasRole(String role) {
+        return currentUsername()
+            .flatMap(username -> roleService.getRolesByUsername(username)
+                .collect(Collectors.toSet()))
+            .flatMap(roleNames -> roleService.contains(roleNames, java.util.Set.of(role)))
+            .defaultIfEmpty(false);
+    }
+
+    Mono<String> currentUsername() {
+        return ReactiveSecurityContextHolder.getContext()
+            .map(SecurityContext::getAuthentication)
+            .filter(Authentication::isAuthenticated)
+            .map(Authentication::getName)
+            .filter(name -> !name.isBlank());
+    }
+
+    Mono<McpToolResult> execute(McpToolInvocation invocation, Mono<Boolean> permitted,
+        java.util.function.Function<Map<String, Object>, Mono<McpToolResult>> action) {
+        var arguments = invocation.arguments() == null
+            ? Map.<String, Object>of() : invocation.arguments();
+        return permitted.flatMap(granted -> {
+            if (!Boolean.TRUE.equals(granted)) {
+                return Mono.just(McpToolResult.error("FORBIDDEN",
+                    "The access key owner needs the submission view or manage permission."));
+            }
+            return action.apply(arguments);
+        });
+    }
+
+    // ---------- 工具 ----------
+
+    private McpToolDefinition listSubmissionsTool() {
+        return McpToolDefinition.builder()
+            .name("list_submissions")
+            .title("List submissions")
+            .description("List visitor submissions with optional status filter. Returns "
+                + "summary fields (title, author, contact, type, status, creation time) "
+                + "without the body content.")
+            .displayTitle("列出投稿")
+            .displayDescription("按状态列出访客投稿摘要，需投稿查看权限。")
+            .category("投稿审核")
+            .inputSchema(objectSchema(Map.of(
+                "status", enumProperty(STATUSES, "Filter by status; omit for all."),
+                "page", integerProperty("Page number, default 1."),
+                "size", integerProperty("Page size, default 20, max 50.")),
+                List.of()))
+            .annotations(McpToolAnnotations.readOnly("List submissions"))
+            .permission(invocation -> canView())
+            .handler(invocation -> execute(invocation, canView(), this::doList))
+            .build();
+    }
+
+    private McpToolDefinition getSubmissionTool() {
+        return McpToolDefinition.builder()
+            .name("get_submission")
+            .title("Get a submission")
+            .description("Get one submission with full body content by name.")
+            .displayTitle("读取投稿")
+            .displayDescription("按名称读取一篇投稿全文，需投稿查看权限。")
+            .category("投稿审核")
+            .inputSchema(objectSchema(Map.of(
+                "name", stringProperty("Submission metadata name.")),
+                List.of("name")))
+            .annotations(McpToolAnnotations.readOnly("Get a submission"))
+            .permission(invocation -> canView())
+            .handler(invocation -> execute(invocation, canView(), this::doGet))
+            .build();
+    }
+
+    private McpToolDefinition rejectSubmissionTool() {
+        return McpToolDefinition.builder()
+            .name("reject_submission")
+            .title("Reject a submission")
+            .description("Reject a PENDING submission with an optional reason; the reason "
+                + "is emailed to the submitter. Only PENDING submissions can be rejected.")
+            .displayTitle("驳回投稿")
+            .displayDescription("驳回待处理投稿并把理由邮件通知投稿人，需投稿管理权限。")
+            .category("投稿审核")
+            .inputSchema(objectSchema(Map.of(
+                "name", stringProperty("Submission metadata name."),
+                "reason", stringProperty("Rejection reason, max 500 chars, emailed to "
+                    + "the submitter.")),
+                List.of("name")))
+            .annotations(McpToolAnnotations.defaults("Reject a submission"))
+            .permission(invocation -> canManage())
+            .handler(invocation -> execute(invocation, canManage(), this::doReject))
+            .build();
+    }
+
+    private McpToolDefinition acceptSubmissionTool() {
+        return McpToolDefinition.builder()
+            .name("accept_submission")
+            .title("Accept a submission")
+            .description("Accept a PENDING submission: creates a draft post from the "
+                + "submission content and links it back. The draft needs manual review "
+                + "and publish in the console.")
+            .displayTitle("采纳投稿")
+            .displayDescription("采纳投稿生成文章草稿并回填关联，需投稿管理权限。")
+            .category("投稿审核")
+            .inputSchema(objectSchema(Map.of(
+                "name", stringProperty("Submission metadata name.")),
+                List.of("name")))
+            .annotations(McpToolAnnotations.defaults("Accept a submission"))
+            .permission(invocation -> canManage())
+            .handler(invocation -> execute(invocation, canManage(), this::doAccept))
+            .build();
+    }
+
+    // ---------- 实现 ----------
+
+    private Mono<McpToolResult> doList(Map<String, Object> args) {
+        var status = stringArg(args, "status");
+        if (status != null && !STATUSES.contains(status)) {
+            throw invalidArgument("Argument 'status' must be one of " + STATUSES);
+        }
+        var page = Math.max(1, intArg(args, "page", 1));
+        var size = Math.min(50, Math.max(1, intArg(args, "size", 20)));
+        var builder = ListOptions.builder();
+        if (status != null) {
+            builder.andQuery(Queries.equal("spec.status", status));
+        }
+        return client.listBy(Submission.class, builder.build(),
+            run.halo.app.extension.PageRequestImpl.of(page, size))
+            .map(result -> McpToolResult.success(pageContent(result), summaryOf(result)));
+    }
+
+    private static String summaryOf(run.halo.app.extension.ListResult<Submission> result) {
+        return "%d of %d submissions on page %d".formatted(
+            result.getItems().size(), result.getTotal(), result.getPage());
+    }
+
+    private static Map<String, Object> pageContent(
+        run.halo.app.extension.ListResult<Submission> result) {
+        var items = result.getItems().stream()
+            .map(SubmissionMcpToolProvider::summary)
+            .toList();
+        Map<String, Object> content = new LinkedHashMap<>();
+        content.put("page", result.getPage());
+        content.put("size", result.getSize());
+        content.put("total", result.getTotal());
+        content.put("items", items);
+        return content;
+    }
+
+    static Map<String, Object> summary(Submission submission) {
+        var spec = submission.getSpec();
+        Map<String, Object> content = new LinkedHashMap<>();
+        content.put("name", submission.getMetadata().getName());
+        content.put("title", spec == null ? null : spec.getTitle());
+        content.put("author", spec == null ? null : spec.getAuthor());
+        content.put("contact", spec == null ? null : spec.getContact());
+        content.put("type", spec == null || spec.getType() == null
+            ? "article" : spec.getType());
+        content.put("url", spec == null ? null : spec.getUrl());
+        content.put("status", spec == null ? null : spec.getStatus());
+        content.put("postName", spec == null ? null : spec.getPostName());
+        content.put("createdAt", submission.getMetadata().getCreationTimestamp());
+        return content;
+    }
+
+    private Mono<McpToolResult> doGet(Map<String, Object> args) {
+        var name = requireString(args, "name");
+        return client.fetch(Submission.class, name)
+            .map(submission -> McpToolResult.success(detail(submission), "Submission detail"))
+            .switchIfEmpty(Mono.just(McpToolResult.error("NOT_FOUND",
+                "Submission not found: " + name)));
+    }
+
+    static Map<String, Object> detail(Submission submission) {
+        var content = new LinkedHashMap<>(summary(submission));
+        var spec = submission.getSpec();
+        content.put("content", spec == null ? null : spec.getContent());
+        content.put("source", spec == null ? null : spec.getSource());
+        return content;
+    }
+
+    private Mono<McpToolResult> doReject(Map<String, Object> args) {
+        var name = requireString(args, "name");
+        var reason = stringArg(args, "reason");
+        if (reason != null && reason.length() > 500) {
+            throw invalidArgument("Argument 'reason' must be at most 500 characters.");
+        }
+        return client.fetch(Submission.class, name)
+            .switchIfEmpty(Mono.error(() -> new McpToolException("NOT_FOUND",
+                "Submission not found: " + name)))
+            .flatMap(submission -> {
+                var spec = submission.getSpec();
+                if (spec == null || !"PENDING".equals(spec.getStatus())) {
+                    return Mono.error(() -> new McpToolException("INVALID_ARGUMENT",
+                        "Only PENDING submissions can be rejected."));
+                }
+                spec.setStatus("REJECTED");
+                return client.update(submission)
+                    .thenReturn(submission);
+            })
+            .map(updated -> McpToolResult.success(
+                Map.<String, Object>of("name", updated.getMetadata().getName(),
+                    "status", "REJECTED"),
+                "Submission rejected"));
+    }
+
+    private Mono<McpToolResult> doAccept(Map<String, Object> args) {
+        var name = requireString(args, "name");
+        return currentUsername()
+            .defaultIfEmpty("admin")
+            .flatMap(operator -> acceptService.accept(name, operator))
+            .map(result -> McpToolResult.success(
+                Map.<String, Object>of("name", result.submissionName(),
+                    "postName", result.postName(),
+                    "status", "APPROVED"),
+                "Submission accepted, draft post created: " + result.postName()))
+            .onErrorResume(IllegalArgumentException.class, e ->
+                Mono.just(McpToolResult.error("INVALID_ARGUMENT", e.getMessage())));
+    }
+
+    // ---------- 参数与 schema 工具 ----------
+
+    static McpToolException invalidArgument(String message) {
+        return new McpToolException("INVALID_ARGUMENT", message);
+    }
+
+    static String requireString(Map<String, Object> args, String key) {
+        var value = stringArg(args, key);
+        if (value == null) {
+            throw invalidArgument("Argument '" + key + "' is required.");
+        }
+        return value;
+    }
+
+    static String stringArg(Map<String, Object> args, String key) {
+        return switch (args.get(key)) {
+            case null -> null;
+            case String value -> value.isBlank() ? null : value.trim();
+            case Number value -> value.toString();
+            case Boolean value -> value.toString();
+            default -> null;
+        };
+    }
+
+    static int intArg(Map<String, Object> args, String key, int defaultValue) {
+        return switch (args.get(key)) {
+            case null -> defaultValue;
+            case Number value -> value.intValue();
+            case String value -> {
+                try {
+                    yield Integer.parseInt(value.trim());
+                } catch (NumberFormatException ex) {
+                    yield defaultValue;
+                }
+            }
+            default -> defaultValue;
+        };
+    }
+
+    static Map<String, Object> objectSchema(Map<String, Object> properties,
+        List<String> required) {
+        Map<String, Object> schema = new LinkedHashMap<>();
+        schema.put("type", "object");
+        schema.put("properties", properties);
+        if (!required.isEmpty()) {
+            schema.put("required", required);
+        }
+        schema.put("additionalProperties", false);
+        return schema;
+    }
+
+    static Map<String, Object> stringProperty(String description) {
+        return property("string", description);
+    }
+
+    static Map<String, Object> integerProperty(String description) {
+        return property("integer", description);
+    }
+
+    static Map<String, Object> enumProperty(List<String> values, String description) {
+        Map<String, Object> schema = new LinkedHashMap<>();
+        schema.put("type", "string");
+        schema.put("enum", values);
+        if (description != null) {
+            schema.put("description", description);
+        }
+        return schema;
+    }
+
+    static Map<String, Object> property(String type, String description) {
+        Map<String, Object> schema = new LinkedHashMap<>();
+        schema.put("type", type);
+        if (description != null) {
+            schema.put("description", description);
+        }
+        return schema;
+    }
+}

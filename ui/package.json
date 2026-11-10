@@ -1,6 +1,6 @@
 {
   "name": "@halo-dev/plugin-post-signature-console",
-  "version": "0.0.5",
+  "version": "0.0.6",
   "type": "module",
   "scripts": {
     "dev": "rsbuild build --env-mode development --watch",

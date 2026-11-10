@@ -42,8 +42,20 @@ public class Submission extends AbstractExtension {
         @Schema(description = "稿件来源：website=在线表单，email=邮箱投稿")
         private String source;
 
-        @Schema(description = "处理状态：PENDING=待处理，DONE=已处理")
+        @Schema(description = "处理状态：PENDING=待处理，APPROVED=已采纳（已生成文章草稿），"
+            + "REJECTED=已驳回，DONE=已处理")
         private String status;
+
+        @Schema(description = "投稿类型：article=文章，idea=想法/选题，link=链接推荐，"
+            + "resource=资源推荐；缺省按 article 处理（兼容旧数据）")
+        private String type;
+
+        @Schema(description = "相关链接：link/resource 类型投稿的推荐地址（选填）")
+        private String url;
+
+        @Schema(description = "采纳后生成的文章名（Post metadata.name），未采纳为空；"
+            + "后台可据此跳转到文章编辑页")
+        private String postName;
 
         @Schema(description = "提交者 IP（用于限流与追溯）")
         private String ip;

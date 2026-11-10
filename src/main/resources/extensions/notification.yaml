@@ -20,6 +20,14 @@ spec:
     - name: content
       type: string
       description: "正文内容"
+    - name: type
+      type: string
+      optional: true
+      description: "投稿类型（文章/想法/链接推荐/资源推荐）"
+    - name: url
+      type: string
+      optional: true
+      description: "推荐链接"
     - name: manageUrl
       type: string
       description: "后台管理链接"
@@ -40,3 +48,18 @@ spec:
       optional: true
       description: "驳回原因"
 
+---
+apiVersion: notification.halo.run/v1alpha1
+kind: ReasonType
+metadata:
+  name: submission-accepted
+spec:
+  displayName: "投稿采纳通知"
+  description: "管理员采纳投稿并生成文章草稿时通知投稿人"
+  properties:
+    - name: title
+      type: string
+      description: "稿件标题"
+    - name: postName
+      type: string
+      description: "生成的文章名"

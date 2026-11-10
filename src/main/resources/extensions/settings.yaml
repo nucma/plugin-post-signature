@@ -1,0 +1,30 @@
+apiVersion: v1alpha1
+kind: Setting
+metadata:
+  name: plugin-post-signature-settings
+spec:
+  forms:
+    - group: submission
+      label: 投稿
+      formSchema:
+        - $formkit: email
+          name: receiveEmail
+          key: receiveEmail
+          label: 收稿邮箱
+          help: 有新投稿时通知发到该邮箱；留空则回退默认 support@nucma.cn
+          value: support@nucma.cn
+        - $formkit: checkbox
+          name: notifySubmitter
+          key: notifySubmitter
+          label: 通知投稿人
+          help: 采纳 / 驳回后给投稿人填写的邮箱发结果通知
+          value: true
+---
+apiVersion: v1alpha1
+kind: ConfigMap
+metadata:
+  name: plugin-post-signature-configmap
+data:
+  submission: |
+    receiveEmail: support@nucma.cn
+    notifySubmitter: true
