@@ -105,8 +105,12 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
             .flatMap(this::validate)
             .flatMap(body -> ensureNotDuplicate(body).thenReturn(body))
             .flatMap(body -> client.create(toEntity(body, clientIp)))
-            .flatMap(created -> mailNotifier.notifyAsync(created)
-                .thenReturn(created))
+            /* 邮件通知不能挡住访客提交：subscribe+emit 走 boundedElastic，这里只发起不等结果。
+               失败已在 notifier 内部吞掉记日志，投稿照常入库。 */
+            .flatMap(created -> {
+                mailNotifier.notifyAsync(created).subscribe();
+                return Mono.just(created);
+            })
             .map(SubmissionPublicEndpoint::toView)
             .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(view))
@@ -175,6 +179,8 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
 
     private static final java.util.regex.Pattern EMAIL_PATTERN =
         java.util.regex.Pattern.compile("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$");
+
+    // 驳回已迁至 SubmissionAdminEndpoint（带 RBAC 校验），公开端点只保留提交动作。
 
     private Mono<SubmissionRequest> validate(SubmissionRequest body) {
         var title = StringUtils.trimToNull(body.title());

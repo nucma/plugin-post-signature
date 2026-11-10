@@ -41,9 +41,9 @@ export default definePlugin({
         component: () => import("./views/SubmissionList.vue"),
         meta: {
           permissions: ["plugin:signature:submission:view"],
-          title: "投稿管理",
+          title: "投稿",
           menu: {
-            name: "投稿管理",
+            name: "投稿",
             group: "content",
             icon: markRaw(SubmissionSendIcon),
             priority: 32,

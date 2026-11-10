@@ -1,6 +1,6 @@
 # plugin-post-signature
 
-Halo 插件：**文章自定义署名**（不绑定注册用户）+ **全网划线**（跨设备共享正文划线）。
+Halo 插件：**文章自定义署名与投稿**（署名不绑定注册用户，访客可在线投稿并邮件通知）+ **全网划线**（跨设备共享正文划线）。
 
 ## 能力一：文章自定义署名
 
@@ -22,6 +22,24 @@ Halo 的「作者」字段（`spec.owner`）只能选注册用户。想让每篇
 | POST | `/plugins/PluginPostSignature/highlights/cancel` | 取消自己那份（`{name, sign}`，计数减到 0 删记录） |
 
 数据存为 Highlight 扩展（`signature.plugin.halo.run/v1alpha1`），写接口匿名但有输入边界防御（文本 ≤ 4000 等）。
+
+历史遗留的「同 `postName + text` 被写成多条记录」会在插件启动时由 `HighlightSplitCleaner` 按确定性 name 合并为一条（signers 取并集），重复执行不产生写入。
+
+## 能力三：投稿（0.0.6 起，0.0.7 完善通知）
+
+访客在主题的 `/submit` 页提交稿件，后台「**投稿**」菜单里审阅——采纳自动建文章草稿、驳回写明理由，两种结果都能邮件通知投稿人。
+
+| 类型 | 说明 |
+| --- | --- |
+| `article` | 文章投稿，正文必填 |
+| `idea` | 想法 / 选题 |
+| `link` / `resource` | 链接 / 资源推荐，必须带 `http(s)://` 链接 |
+
+通知链路要点：先 `subscribe` 再 `emit`（Halo 通知中心按订阅关系投递，只 emit 会被丢弃），收件人用内部属性 `props.receiptEmail` 匹配；投递为 fire-and-forget + 10 秒超时，SMTP 抖动不影响入库。收稿邮箱在「投稿」设置组里配，缺省 `support@nucma.cn`。
+
+## 能力四：MCP 工具
+
+装了 Halo MCP Server（`>=1.3.0 & <2.0.0`）后注册 5 个工具，运行态名为 `PluginPostSignature__*`：`list_submissions`（摘要列表，不含正文）、`get_submission`（全文）、`accept_submission`（采纳并建草稿）、`reject_submission`（驳回并附理由）、`send_test_mail`（发测试邮件，返回实际收件人——**派发成功不等于送达**，收不到请查 SMTP 与日志里的 `MailConnectException`）。审核类工具绑定既有 role-template 的 manage 权限；未装 MCP Server 时相关类不加载，插件功能不受影响。
 
 
 ## 使用
@@ -76,4 +94,4 @@ cd ui && pnpm install && pnpm build     # 控制台前端，产物进 src/main/r
 
 ## 版本
 
-`0.MINOR.PATCH`，tag 与版本号一致、不加 `v`。当前 `0.0.2`。
+`0.MINOR.PATCH`，tag 与版本号一致、不加 `v`。当前 `0.0.7`。
