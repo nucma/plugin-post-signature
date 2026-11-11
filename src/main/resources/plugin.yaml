@@ -3,8 +3,11 @@ kind: Plugin
 metadata:
   name: PluginPostSignature
 spec:
-  version: 0.0.5
+  version: 0.0.7
   requires: ">=2.27.0"
+  pluginDependencies:
+    # MCP Server 在场时投稿 MCP 工具自动加入工具目录；不在场不影响插件启动。
+    mcp-server?: ">=1.3.0 & <2.0.0"
   author:
     name: chenhufei
     website: https://github.com/chenhufei
@@ -17,3 +20,5 @@ spec:
   repo: https://gitee.com/nucma/plugin-post-signature
   issues: https://gitee.com/nucma/plugin-post-signature/issues
   enabled: true
+  settingName: plugin-post-signature-settings
+  configMapName: plugin-post-signature-configmap

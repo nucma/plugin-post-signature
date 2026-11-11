@@ -4,7 +4,7 @@ metadata:
   name: submission-new
 spec:
   displayName: "新投稿通知"
-  description: "有访客提交新投稿时通知收稿邮箱"
+  description: "有访客提交新投稿时通知收稿邮箱与管理员"
   properties:
     - name: title
       type: string
@@ -20,9 +20,36 @@ spec:
     - name: content
       type: string
       description: "正文内容"
+    - name: type
+      type: string
+      optional: true
+      description: "投稿类型（文章/想法/链接推荐/资源推荐）"
+    - name: url
+      type: string
+      optional: true
+      description: "推荐链接"
     - name: manageUrl
       type: string
       description: "后台管理链接"
+    - name: receiptEmail
+      type: string
+      description: "收件邮箱（订阅表达式按它匹配，模板可不用）"
+---
+apiVersion: notification.halo.run/v1alpha1
+kind: ReasonType
+metadata:
+  name: submission-received
+spec:
+  displayName: "投稿回执通知"
+  description: "访客提交投稿后，给投稿人本人发一封「已收到」回执"
+  properties:
+    - name: title
+      type: string
+      description: "稿件标题"
+    - name: type
+      type: string
+      optional: true
+      description: "投稿类型（文章/想法/链接推荐/资源推荐）"
     - name: receiptEmail
       type: string
       description: "收件邮箱（订阅表达式按它匹配，模板可不用）"
@@ -45,4 +72,40 @@ spec:
     - name: receiptEmail
       type: string
       description: "收件邮箱（订阅表达式按它匹配，模板可不用）"
-
+---
+apiVersion: notification.halo.run/v1alpha1
+kind: ReasonType
+metadata:
+  name: submission-accepted
+spec:
+  displayName: "投稿采纳通知"
+  description: "管理员采纳投稿并生成文章草稿时通知投稿人"
+  properties:
+    - name: title
+      type: string
+      description: "稿件标题"
+    - name: postName
+      type: string
+      description: "生成的文章名"
+    - name: receiptEmail
+      type: string
+      description: "收件邮箱（订阅表达式按它匹配，模板可不用）"
+---
+apiVersion: notification.halo.run/v1alpha1
+kind: ReasonType
+metadata:
+  name: submission-done
+spec:
+  displayName: "投稿收纳通知"
+  description: "管理员把投稿标记为已处理（收录入库）时通知投稿人"
+  properties:
+    - name: title
+      type: string
+      description: "稿件标题"
+    - name: postName
+      type: string
+      optional: true
+      description: "若已建稿，关联的文章名"
+    - name: receiptEmail
+      type: string
+      description: "收件邮箱（订阅表达式按它匹配，模板可不用）"

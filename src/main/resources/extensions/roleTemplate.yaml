@@ -64,8 +64,9 @@ rules:
   - apiGroups: [ "signature.plugin.halo.run" ]
     resources: [ "submissions" ]
     verbs: [ "update", "delete", "deletecollection" ]
-  # 驳回端点：POST /plugins/PluginPostSignature/submissions/{name}/reject
-  - apiGroups: [ "api.plugin.halo.run" ]
-    resources: [ "plugins/submissions/reject" ]
-    resourceNames: [ "PluginPostSignature" ]
+  # 驳回端点：POST /apis/signature.plugin.halo.run/v1alpha1/submissions/{name}/reject
+  # 采纳端点：POST /apis/signature.plugin.halo.run/v1alpha1/submissions/{name}/accept
+  # （管理动作走 CRD 域，不进公开端点；见 SubmissionAdminEndpoint）
+  - apiGroups: [ "signature.plugin.halo.run" ]
+    resources: [ "submissions/reject", "submissions/accept" ]
     verbs: [ "create" ]

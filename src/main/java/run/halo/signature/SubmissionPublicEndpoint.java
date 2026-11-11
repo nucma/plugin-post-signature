@@ -10,8 +10,6 @@ import io.github.resilience4j.ratelimiter.RequestNotPermitted;
 import io.github.resilience4j.reactor.ratelimiter.operator.RateLimiterOperator;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.Comparator;
-import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -36,13 +34,16 @@ import run.halo.app.plugin.ApiVersion;
  * 投稿公开 API：无需登录。
  *
  * <ul>
- *   <li>{@code POST /plugins/PluginPostSignature/submissions} 提交一篇投稿；</li>
- *   <li>{@code GET /plugins/PluginPostSignature/submissions} 查询投稿列表（后台管理用）。</li>
+ *   <li>{@code POST /plugins/PluginPostSignature/submissions} 提交一篇投稿。</li>
  * </ul>
+ *
+ * <p>只暴露提交这一个动作。查询走 CRD 域（后台 UI），驳回走
+ * {@link SubmissionAdminEndpoint}——公开端点不开读取口，避免待审稿件
+ * （含投稿人联系方式）被匿名拉取。</p>
  *
  * <p>提交成功后通过 {@link SubmissionMailNotifier} 把邮件通知投递到站点收稿邮箱
  * {@code support@nucma.cn}。邮件投递失败不影响投稿入库——只记录日志，避免因为
- * SMTP 抖动丢掉访客稿件。
+ * SMTP 抖动丢掉访客稿件。</p>
  *
  * @since 0.0.3
  */
@@ -60,10 +61,22 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
         .timeoutDuration(Duration.ZERO)
         .build();
 
+    /** 按 IP 维度登记限流器名，空闲后清理，防注册表随公网访问无限增长。 */
+    private final java.util.Set<String> limiterNames =
+        java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private final java.util.Map<String, Long> limiterLastUsed = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final int LIMITER_PRUNE_THRESHOLD = 64;
+    private static final long LIMITER_IDLE_MS = Duration.ofMinutes(30).toMillis();
+
     static final int TITLE_MAX = 120;
     static final int CONTENT_MAX = 20000;
     static final int CONTACT_MAX = 200;
     static final int AUTHOR_MAX = 80;
+    static final int URL_MAX = 500;
+
+    /** 投稿类型白名单；link / resource 必须带合法 URL。 */
+    static final java.util.Set<String> SUBMISSION_TYPES =
+        java.util.Set.of("article", "idea", "link", "resource");
 
     private final ReactiveExtensionClient client;
     private final SubmissionMailNotifier mailNotifier;
@@ -77,14 +90,6 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
                 builder -> builder.operationId("CreateSubmission")
                     .description("Submit an article (public, no auth)")
                     .tag(tag))
-            .GET("/plugins/PluginPostSignature/submissions", this::listSubmissions,
-                builder -> builder.operationId("ListSubmissions")
-                    .description("List submitted articles (admin)")
-                    .tag(tag))
-            .POST("/plugins/PluginPostSignature/submissions/{name}/reject", this::rejectSubmission,
-                builder -> builder.operationId("RejectSubmission")
-                    .description("Reject a submission and notify the author by email (admin)")
-                    .tag(tag))
             .build();
     }
 
@@ -94,18 +99,14 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
     }
 
     private Mono<ServerResponse> createSubmission(ServerRequest request) {
-        var limiter = rateLimiterRegistry.rateLimiter(
-            "submission-" + ipOf(request), SUBMIT_RATE_LIMITER_CONFIG);
+        var clientIp = clientIp(request);
+        var limiter = limiterFor(clientIp);
         return request.bodyToMono(SubmissionRequest.class)
             .flatMap(this::validate)
             .flatMap(body -> ensureNotDuplicate(body).thenReturn(body))
-            .flatMap(body -> client.create(toEntity(body, ipOf(request))))
-            /* 邮件通知不能挡住访客提交：subscribe+emit 走 boundedElastic，这里只发起不等结果。
-               失败已在 notifier 内部吞掉记日志，投稿照常入库。 */
-            .flatMap(created -> {
-                mailNotifier.notifyAsync(created).subscribe();
-                return Mono.just(created);
-            })
+            .flatMap(body -> client.create(toEntity(body, clientIp)))
+            .flatMap(created -> mailNotifier.notifyAsync(created)
+                .thenReturn(created))
             .map(SubmissionPublicEndpoint::toView)
             .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(view))
@@ -124,6 +125,39 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
             });
     }
 
+    /** 取（或创建）该 IP 的限流器，并登记用于空闲清理。 */
+    private RateLimiter limiterFor(String clientIp) {
+        var name = "submission-ip-" + clientIp;
+        limiterNames.add(name);
+        limiterLastUsed.put(name, System.currentTimeMillis());
+        pruneLimitersIfNeeded();
+        return rateLimiterRegistry.rateLimiter(name, SUBMIT_RATE_LIMITER_CONFIG);
+    }
+
+    /** 超过阈值后清理 30 分钟未用的 IP 限流器，防注册表无限增长（同划线端点口径）。 */
+    private void pruneLimitersIfNeeded() {
+        if (limiterNames.size() <= LIMITER_PRUNE_THRESHOLD) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        limiterLastUsed.forEach((name, lastUsed) -> {
+            if (now - lastUsed > LIMITER_IDLE_MS) {
+                limiterLastUsed.remove(name);
+                if (limiterNames.remove(name)) {
+                    rateLimiterRegistry.remove(name);
+                }
+            }
+        });
+    }
+
+    /**
+     * 取客户端 IP（限流 key 与入库追溯共用）：可信代理才读 XFF 右值，直连用 socket 地址。
+     * 详见 {@link ClientIpUtils}。
+     */
+    private static String clientIp(ServerRequest request) {
+        return ClientIpUtils.of(request);
+    }
+
     /**
      * 同一邮箱已有待处理（PENDING）投稿时拒绝，防止用同一邮箱反复刷稿。
      */
@@ -139,69 +173,8 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
                 : Mono.error(new IllegalArgumentException("该邮箱已提交过投稿，请等待处理或更换邮箱")));
     }
 
-    private Mono<ServerResponse> listSubmissions(ServerRequest request) {
-        var listOptions = ListOptions.builder()
-            .andQuery(equal("spec.status", "PENDING"))
-            .build();
-        return client.listAll(Submission.class, listOptions, null)
-            .collectList()
-            .map(list -> list.stream()
-                .sorted(Comparator.comparing(
-                    (Submission s) -> s.getMetadata().getCreationTimestamp() == null
-                        ? Instant.EPOCH : s.getMetadata().getCreationTimestamp())
-                    .reversed())
-                .map(SubmissionPublicEndpoint::toView)
-                .toList())
-            .flatMap(items -> ServerResponse.ok().bodyValue(items))
-            .onErrorResume(error -> {
-                log.error("查询投稿失败", error);
-                return ServerResponse.status(500)
-                    .bodyValue(new ErrorResponse("查询投稿失败，请稍后重试"));
-            });
-    }
-
     private static final java.util.regex.Pattern EMAIL_PATTERN =
         java.util.regex.Pattern.compile("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$");
-
-    /**
-     * 驳回投稿：状态置 REJECTED，并给投稿人填写的邮箱发驳回通知。
-     */
-    private Mono<ServerResponse> rejectSubmission(ServerRequest request) {
-        var name = request.pathVariable("name");
-        return request.bodyToMono(RejectRequest.class)
-            .defaultIfEmpty(new RejectRequest(null))
-            .flatMap(body -> client.fetch(Submission.class, name)
-                .switchIfEmpty(Mono.error(new IllegalArgumentException("投稿不存在或已被删除")))
-                .flatMap(submission -> {
-                    var spec = submission.getSpec();
-                    if (spec == null) {
-                        return Mono.error(new IllegalArgumentException("投稿数据异常"));
-                    }
-                    spec.setStatus("REJECTED");
-                    return client.update(submission)
-                        .flatMap(updated -> {
-                            // 同上：通知后台发，后台点「驳回」不用等 SMTP
-                            mailNotifier.notifyRejectedAsync(updated,
-                                body == null ? null : body.reason()).subscribe();
-                            return Mono.just(updated);
-                        });
-                }))
-            .map(SubmissionPublicEndpoint::toView)
-            .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
-                .bodyValue(view))
-            .onErrorResume(IllegalArgumentException.class, e -> ServerResponse.badRequest()
-                .contentType(MediaType.APPLICATION_JSON)
-                .bodyValue(new ErrorResponse(e.getMessage())))
-            .onErrorResume(error -> {
-                log.error("驳回投稿失败", error);
-                return ServerResponse.status(500)
-                    .contentType(MediaType.APPLICATION_JSON)
-                    .bodyValue(new ErrorResponse("驳回失败，请稍后重试"));
-            });
-    }
-
-    /** 驳回请求体。 */
-    public record RejectRequest(String reason) {}
 
     private Mono<SubmissionRequest> validate(SubmissionRequest body) {
         var title = StringUtils.trimToNull(body.title());
@@ -228,7 +201,26 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
         if (author != null && author.length() > AUTHOR_MAX) {
             return Mono.error(new IllegalArgumentException("署名过长"));
         }
-        return Mono.just(new SubmissionRequest(title, content, contact, author));
+        // 类型：缺省 article（兼容旧客户端）；白名单外一律拒绝。
+        var type = StringUtils.defaultIfBlank(StringUtils.trimToNull(body.type()), "article");
+        if (!SUBMISSION_TYPES.contains(type)) {
+            return Mono.error(new IllegalArgumentException("不支持的投稿类型"));
+        }
+        // 链接：link / resource 需要填推荐地址；article / idea 选填。
+        var url = StringUtils.trimToNull(body.url());
+        if (url != null) {
+            if (url.length() > URL_MAX) {
+                return Mono.error(new IllegalArgumentException("链接过长"));
+            }
+            if (!("http://".equalsIgnoreCase(url.substring(0, 7))
+                || "https://".equalsIgnoreCase(url.substring(0, 8)))) {
+                return Mono.error(new IllegalArgumentException("链接必须以 http(s):// 开头"));
+            }
+        }
+        if (url == null && ("link".equals(type) || "resource".equals(type))) {
+            return Mono.error(new IllegalArgumentException("该类型投稿需要填写推荐链接"));
+        }
+        return Mono.just(new SubmissionRequest(title, content, contact, author, type, url));
     }
 
     private static Submission toEntity(SubmissionRequest body, String ip) {
@@ -242,18 +234,13 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
         spec.setContent(body.content());
         spec.setContact(body.contact());
         spec.setAuthor(body.author());
+        spec.setType(body.type());
+        spec.setUrl(body.url());
         spec.setSource("website");
         spec.setStatus("PENDING");
         spec.setIp(ip);
         submission.setSpec(spec);
         return submission;
-    }
-
-    private static String ipOf(ServerRequest request) {
-        var ip = request.remoteAddress()
-            .map(addr -> addr.getAddress() == null ? null : addr.getAddress().getHostAddress())
-            .orElse("");
-        return StringUtils.defaultIfBlank(ip, "unknown");
     }
 
     private static SubmissionView toView(Submission s) {
@@ -266,6 +253,7 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
             spec == null ? null : spec.getAuthor(),
             spec == null ? null : spec.getSource(),
             spec == null ? null : spec.getStatus(),
+            spec == null ? null : spec.getType(),
             s.getMetadata().getCreationTimestamp() == null
                 ? null : s.getMetadata().getCreationTimestamp().toString()
         );
@@ -273,11 +261,11 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
 
     /** 提交请求体。 */
     public record SubmissionRequest(String title, String content, String contact,
-        String author) {}
+        String author, String type, String url) {}
 
     /** 公开视图：不回显 IP，避免泄露访客信息。 */
     public record SubmissionView(String name, String title, String content, String contact,
-        String author, String source, String status, String creationTime) {}
+        String author, String source, String status, String type, String creationTime) {}
 
     /** 错误响应。 */
     public record ErrorResponse(String message) {}

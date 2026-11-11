@@ -1,0 +1,244 @@
+package run.halo.signature;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+import java.net.InetSocketAddress;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
+
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.data.domain.Sort;
+import org.springframework.web.reactive.function.server.ServerRequest;
+import org.springframework.web.reactive.function.server.ServerResponse;
+
+import io.github.resilience4j.ratelimiter.RateLimiterRegistry;
+import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
+import run.halo.app.extension.ListOptions;
+import run.halo.app.extension.Metadata;
+import run.halo.app.extension.ReactiveExtensionClient;
+
+/**
+ * {@link HighlightsEndpoint} 并发正确性回归（0.0.6 并发缺陷修复）。
+ *
+ * <p>测试只看可观测行为（HTTP 状态、存储调用次数、落库内容），不绑定私有实现：
+ * <ul>
+ *   <li>L1 —— find-or-create 幂等：create 撞唯一性冲突后必须重查复用已有记录，绝不重建；</li>
+ *   <li>L2 —— 过期 cancel 被明确拒绝（不做覆盖性更新）；清空后的删除基于最新状态做条件判断。</li>
+ * </ul>
+ */
+class HighlightsEndpointTest {
+
+    private final ReactiveExtensionClient client = mock(ReactiveExtensionClient.class);
+
+    private final HighlightsEndpoint endpoint =
+        new HighlightsEndpoint(client, RateLimiterRegistry.ofDefaults());
+
+    /* ---------- L1：find-or-create 幂等 ---------- */
+
+    @Test
+    @DisplayName("L1：并发首签 create 撞唯一性冲突后重查并复用已有记录，不重复创建")
+    void createConflictReusesExistingRecordInsteadOfRecreating() {
+        var existing = highlight("hl-existing", "post-1", "同一段文本");
+        // 第一次索引查询（并发对手尚未落库可见）为空；冲突重查后对手的记录已可见
+        when(client.listAll(eq(Highlight.class), any(ListOptions.class), any(Sort.class)))
+            .thenReturn(Flux.empty())
+            .thenReturn(Flux.just(existing));
+        // Halo 对确定性 name 的重复 create 抛出存储唯一性冲突
+        when(client.create(any(Highlight.class)))
+            .thenReturn(Mono.error(new DataIntegrityViolationException("duplicate store key")));
+        when(client.fetch(Highlight.class, "hl-existing")).thenReturn(Mono.just(existing));
+        when(client.update(any())).thenAnswer(invocation -> Mono.just(invocation.getArgument(0)));
+
+        var response = endpoint.submitHighlight(submitRequest("post-1", "同一段文本", "sign-1"))
+            .block();
+
+        assertThat(response).isNotNull();
+        assertThat(response.statusCode().value()).isEqualTo(200);
+        // 杀手断言：哪怕 create 冲突，也只创建一次——冲突路径必须重查复用而不是再建
+        verify(client, times(1)).create(any(Highlight.class));
+        verify(client, times(1)).update(any());
+        // 复用的是已有记录：签名加在对手创建的记录上，计数没有分裂
+        assertThat(existing.getSpec().getSigners()).containsOnly("sign-1");
+    }
+
+    @Test
+    @DisplayName("L1：新建走确定性 name（同一 postName+text 两次派生同名），且不设 generateName")
+    void newRecordUsesDeterministicNameWithoutGenerateName() {
+        when(client.listAll(eq(Highlight.class), any(ListOptions.class), any(Sort.class)))
+            .thenReturn(Flux.empty());
+        var created = Collections.synchronizedList(new ArrayList<Highlight>());
+        when(client.create(any(Highlight.class))).thenAnswer(invocation -> {
+            created.add(invocation.getArgument(0));
+            return Mono.just(invocation.getArgument(0));
+        });
+        when(client.fetch(eq(Highlight.class), anyString())).thenAnswer(invocation ->
+            Mono.just(created.get(created.size() - 1)));
+        when(client.update(any())).thenAnswer(invocation -> Mono.just(invocation.getArgument(0)));
+
+        endpoint.submitHighlight(submitRequest("post-1", "文本甲", "sign-1")).block();
+        endpoint.submitHighlight(submitRequest("post-1", "文本甲", "sign-2")).block();
+
+        assertThat(created).hasSize(2);
+        var firstName = created.get(0).getMetadata().getName();
+        var secondName = created.get(1).getMetadata().getName();
+        assertThat(firstName).matches("hl-[0-9a-f]{40}");
+        // 杀手断言：generateName 非空会让 Halo 在冲突时换随机名重试，重新制造重复记录
+        assertThat(created.get(0).getMetadata().getGenerateName()).isNull();
+        // 同一 postName + text 派生出相同 name，重复创建会撞唯一性冲突而不是静默分裂
+        assertThat(secondName).isEqualTo(firstName);
+    }
+
+    /* ---------- L2：cancel/submit 竞态的状态机守卫 ---------- */
+
+    @Test
+    @DisplayName("L2：过期 cancel（sign 已不在最新记录中）返回 400 明确错误，不做覆盖性更新")
+    void staleCancelIsRejectedWithoutOverwriting() {
+        var record = highlight("hl-x", "post-1", "文本", "other-sign");
+        when(client.fetch(Highlight.class, "hl-x")).thenReturn(Mono.just(record));
+
+        var response = endpoint.cancelHighlight(
+            cancelRequest("hl-x", "post-1", "文本", "gone-sign")).block();
+
+        assertThat(response).isNotNull();
+        assertThat(response.statusCode().value()).isEqualTo(400);
+        // 杀手断言：过期请求不得再触发任何更新/删除（旧行为是静默 no-op + 可能误删）
+        verify(client, never()).update(any());
+        verify(client, never()).delete(any());
+    }
+
+    @Test
+    @DisplayName("L2：cancel 清空后删除前重取最新状态，并发 submit 已写入新签名则不删记录")
+    void deleteIsSkippedWhenConcurrentSubmitReaddedSigner() {
+        var record = highlight("hl-x", "post-1", "文本", "sign-1");
+        when(client.fetch(Highlight.class, "hl-x"))
+            .thenReturn(Mono.just(record))   // cancel 入口的存任性检查
+            .thenReturn(Mono.just(record))   // persistWithRetry 重取最新
+            // 删除前条件重取：并发 submit 已重新写入 sign-2
+            .thenReturn(Mono.just(highlight("hl-x", "post-1", "文本", "sign-2")));
+        when(client.update(any())).thenAnswer(invocation -> Mono.just(invocation.getArgument(0)));
+
+        var response = endpoint.cancelHighlight(
+            cancelRequest("hl-x", "post-1", "文本", "sign-1")).block();
+
+        assertThat(response).isNotNull();
+        assertThat(response.statusCode().value()).isEqualTo(200);
+        // 杀手断言：记录里已有并发写入的新签名，绝不能删
+        verify(client, never()).delete(any());
+    }
+
+    @Test
+    @DisplayName("L2：signers 清空且删除前重取仍为空时，条件删除正常执行")
+    void emptyRecordIsDeletedAfterConditionalRecheck() {
+        var record = highlight("hl-x", "post-1", "文本", "sign-1");
+        when(client.fetch(Highlight.class, "hl-x"))
+            .thenReturn(Mono.just(record))  // cancel 入口
+            .thenReturn(Mono.just(record))  // persistWithRetry 重取
+            .thenReturn(Mono.just(record)); // 删除前重取：仍为空
+        when(client.update(any())).thenAnswer(invocation -> Mono.just(invocation.getArgument(0)));
+        when(client.delete(any(Highlight.class))).thenReturn(Mono.just(record));
+
+        var response = endpoint.cancelHighlight(
+            cancelRequest("hl-x", "post-1", "文本", "sign-1")).block();
+
+        assertThat(response).isNotNull();
+        assertThat(response.statusCode().value()).isEqualTo(200);
+        verify(client, times(1)).delete(any(Highlight.class));
+    }
+
+    /* ---------- 既有行为回归（0.0.4 互踢重试不回退） ---------- */
+
+    @Test
+    @DisplayName("回归：首签正常路径仍能创建记录并加签名")
+    void firstSubmitStillCreatesRecordAndAddsSigner() {
+        when(client.listAll(eq(Highlight.class), any(ListOptions.class), any(Sort.class)))
+            .thenReturn(Flux.empty());
+        var created = new AtomicReference<Highlight>();
+        when(client.create(any(Highlight.class))).thenAnswer(invocation -> {
+            created.set(invocation.getArgument(0));
+            return Mono.just(invocation.getArgument(0));
+        });
+        when(client.fetch(eq(Highlight.class), anyString()))
+            .thenAnswer(invocation -> Mono.just(created.get()));
+        when(client.update(any())).thenAnswer(invocation -> Mono.just(invocation.getArgument(0)));
+
+        var response = endpoint.submitHighlight(submitRequest("post-1", "新文本", "sign-1"))
+            .block();
+
+        assertThat(response).isNotNull();
+        assertThat(response.statusCode().value()).isEqualTo(200);
+        verify(client, times(1)).create(any(Highlight.class));
+        var spec = created.get().getSpec();
+        assertThat(spec.getPostName()).isEqualTo("post-1");
+        assertThat(spec.getText()).isEqualTo("新文本");
+        assertThat(spec.getSigners()).containsOnly("sign-1");
+        assertThat(spec.getCreatedAt()).isNotBlank();
+    }
+
+    /* ---------- 测试夹具 ---------- */
+
+    private static ServerRequest submitRequest(String postName, String text, String sign) {
+        var req = new HighlightsEndpoint.SubmitRequest();
+        req.postName = postName;
+        req.text = text;
+        req.sign = sign;
+        req.start = 1;
+        req.end = 5;
+        return serverRequestOf(req, HighlightsEndpoint.SubmitRequest.class);
+    }
+
+    private static ServerRequest cancelRequest(String name, String postName, String text,
+        String sign) {
+        var req = new HighlightsEndpoint.CancelRequest();
+        req.name = name;
+        req.postName = postName;
+        req.text = text;
+        req.sign = sign;
+        return serverRequestOf(req, HighlightsEndpoint.CancelRequest.class);
+    }
+
+    /**
+     * 构造带合法远端地址的 mock 请求：公网 IP 直接走 socket 口径，
+     * 不会触碰 headers/exchange，限流键稳定且不影响断言。
+     */
+    @SuppressWarnings("unchecked")
+    private static <T> ServerRequest serverRequestOf(T body, Class<T> bodyType) {
+        var request = mock(ServerRequest.class);
+        when(request.remoteAddress())
+            .thenReturn(Optional.of(new InetSocketAddress("203.0.113.9", 12345)));
+        // ClientIpUtils 以 request.headers()::firstHeader 构造方法引用，headers() 必须非 null
+        when(request.headers()).thenReturn(mock(ServerRequest.Headers.class));
+        when(request.bodyToMono(bodyType)).thenReturn(Mono.just(body));
+        return request;
+    }
+
+    private static Highlight highlight(String name, String postName, String text,
+        String... signers) {
+        var metadata = new Metadata();
+        metadata.setName(name);
+        var spec = new Highlight.HighlightSpec();
+        spec.setPostName(postName);
+        spec.setText(text);
+        spec.setSigners(new LinkedHashSet<>(List.of(signers)));
+        spec.setCreatedAt(Instant.now().toString());
+        var highlight = new Highlight();
+        highlight.setMetadata(metadata);
+        highlight.setSpec(spec);
+        return highlight;
+    }
+}

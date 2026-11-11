@@ -1,12 +1,18 @@
 package run.halo.signature;
 
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 import org.springframework.stereotype.Component;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 import run.halo.app.core.extension.notification.Reason;
@@ -15,17 +21,22 @@ import run.halo.app.infra.ExternalLinkProcessor;
 import run.halo.app.notification.NotificationCenter;
 import run.halo.app.notification.NotificationReasonEmitter;
 import run.halo.app.notification.UserIdentity;
+import run.halo.app.plugin.ReactiveSettingFetcher;
 
 /**
- * 投稿邮件通知：把新投稿以邮件投递到站点收稿邮箱 {@code support@nucma.cn}。
+ * 投稿邮件通知：新投稿通知收稿邮箱与管理员、回执给投稿人，驳回 / 采纳 / 收纳通知投稿人。
  *
  * <p>邮件走 Halo 通知中心（与成员插件同一套机制），发信依赖站点已配置的邮件通知器。
- * 投递失败只记日志、不影响投稿入库——避免 SMTP 抖动丢稿。</p>
+ * 投递失败只记日志、不影响业务——避免 SMTP 抖动把投稿或审核动作搞失败。</p>
  *
  * <p><strong>通知中心是按订阅关系投递的</strong>：只 emit 不订阅，Reason 建出来但没有任何
- * 接收者，邮件永远发不出去（这正是之前「投稿不发邮件」的原因）。所以每次投递前都要先
+ * 接收者，会被无视、邮件永远发不出去。所以每次投递前都要先
  * {@code notificationCenter.subscribe(subscriber, interestReason)}，再 emit，顺序反了无效。
- * 订阅以「收件邮箱 + reasonType」为键，重复订阅会先删旧的再建，不会堆垃圾。</p>
+ * 订阅以「收件邮箱 + reasonType」为键，Halo 内部按该组合命名，重复订阅是覆盖而不是堆垃圾。</p>
+ *
+ * <p><strong>多收件人必须一人一条 Reason</strong>：订阅表达式按 {@code props.receiptEmail}
+ * 匹配，一条 Reason 的 attributes 只能带一个 {@code receiptEmail}，所以收稿邮箱 + 管理员
+ * 两个地址要各 emit 一次，不能合并在同一条里。</p>
  *
  * @since 0.0.3
  */
@@ -34,14 +45,26 @@ import run.halo.app.notification.UserIdentity;
 @RequiredArgsConstructor
 public class SubmissionMailNotifier {
 
-    /** 收稿邮箱；投稿通知统一发到这里。 */
-    static final String RECEIVE_EMAIL = "support@nucma.cn";
+    /** 收稿邮箱缺省值；后台「投稿」设置可覆盖。 */
+    static final String DEFAULT_RECEIVE_EMAIL = "support@nucma.cn";
+
+    /** 管理员抄送邮箱缺省值；后台「投稿」设置可覆盖。 */
+    static final String DEFAULT_ADMIN_EMAIL = "admin@nucma.cn";
 
     /** ReasonType 名称，与 extensions/notification.yaml 里声明的保持一致。 */
     static final String SUBMISSION_REASON = "submission-new";
 
+    /** 投稿回执 ReasonType（发给投稿人本人，告知「已收到」）。 */
+    static final String SUBMISSION_RECEIVED_REASON = "submission-received";
+
     /** 驳回通知 ReasonType 名称。 */
     static final String SUBMISSION_REJECTED_REASON = "submission-rejected";
+
+    /** 采纳通知 ReasonType 名称。 */
+    static final String SUBMISSION_ACCEPTED_REASON = "submission-accepted";
+
+    /** 收纳（标记已处理）通知 ReasonType 名称。 */
+    static final String SUBMISSION_DONE_REASON = "submission-done";
 
     /** 收件人属性名：订阅表达式按它匹配，模板按需取用。 */
     static final String RECEIPT_EMAIL_ATTR = "receiptEmail";
@@ -49,95 +72,261 @@ public class SubmissionMailNotifier {
     /** 通知中心卡住时不能让线程无限 pending，超时即放弃本次通知。 */
     static final Duration NOTIFY_TIMEOUT = Duration.ofSeconds(10);
 
+    /** 联系方式是否为邮箱：只对邮箱发回执，微信 / QQ / 手机发不了。 */
+    private static final Pattern EMAIL_PATTERN =
+        Pattern.compile("^[^@\\s,;]+@[^@\\s,;]+\\.[^@\\s,;]{2,}$");
+
     private final NotificationReasonEmitter notificationReasonEmitter;
     private final NotificationCenter notificationCenter;
     private final ExternalLinkProcessor externalLinkProcessor;
+    private final ReactiveSettingFetcher settingFetcher;
+
+    /** 后台「投稿」设置组。 */
+    @lombok.Data
+    public static class SubmissionConfig {
+        /** 收稿邮箱，支持用逗号分隔写多个。 */
+        private String receiveEmail;
+        /** 管理员抄送邮箱，支持用逗号分隔写多个。 */
+        private String adminEmail;
+        /** 是否给投稿人发回执 / 结果通知。 */
+        private boolean notifySubmitter = true;
+    }
+
+    private Mono<SubmissionConfig> config() {
+        return settingFetcher.fetch("submission", SubmissionConfig.class)
+            // 配置读不到就按默认值走，但必须留痕：Halo 的 ConfigMap 值必须是 JSON，
+            // 写成 YAML 会解析失败并被静默吞掉，表现为「后台改了设置没反应」。
+            .doOnError(error -> log.warn("读取投稿设置失败，本次按默认值处理: {}", error.toString()))
+            .defaultIfEmpty(defaults())
+            .onErrorReturn(defaults());
+    }
+
+    private static SubmissionConfig defaults() {
+        var cfg = new SubmissionConfig();
+        cfg.setReceiveEmail(DEFAULT_RECEIVE_EMAIL);
+        cfg.setAdminEmail(DEFAULT_ADMIN_EMAIL);
+        cfg.setNotifySubmitter(true);
+        return cfg;
+    }
 
     /**
-     * 异步投递投稿通知，永不抛错（失败仅记日志）。
+     * 收稿收件人：收稿邮箱 + 管理员抄送，去重后返回。
+     *
+     * <p>两个字段都留空（旧版本升级上来、ConfigMap 里没有 adminEmail）时各自回退默认邮箱，
+     * 保证收稿邮箱与管理员一定有人收到——宁可多发一封，也不要不发。</p>
+     */
+    Mono<List<String>> staffEmails() {
+        return config().map(cfg -> {
+            var receive = parseEmails(cfg.getReceiveEmail());
+            if (receive.isEmpty()) {
+                receive = List.of(DEFAULT_RECEIVE_EMAIL);
+            }
+            var admin = parseEmails(cfg.getAdminEmail());
+            if (admin.isEmpty()) {
+                admin = List.of(DEFAULT_ADMIN_EMAIL);
+            }
+            var emails = new ArrayList<String>();
+            emails.addAll(receive);
+            emails.addAll(admin);
+            return emails.stream().distinct().toList();
+        });
+    }
+
+    /** 是否给投稿人发通知（后台可关）。 */
+    Mono<Boolean> notifySubmitterEnabled() {
+        return config().map(SubmissionConfig::isNotifySubmitter);
+    }
+
+    /** 收稿邮箱（首个，兼容旧调用）。 */
+    Mono<String> receiveEmail() {
+        return staffEmails().map(list -> list.get(0));
+    }
+
+    /**
+     * 新投稿：通知收稿邮箱与管理员，并给投稿人本人发「已收到」回执。
+     *
+     * <p>永不抛错（失败仅记日志）——邮件不能反向影响投稿入库。</p>
      */
     public Mono<Void> notifyAsync(Submission submission) {
-        return Mono.defer(() -> publish(submission))
+        return Mono.defer(() -> publishNew(submission).then(receipt(submission)))
             .subscribeOn(Schedulers.boundedElastic())
             .timeout(NOTIFY_TIMEOUT)
             .onErrorResume(error -> {
-                log.warn("投稿邮件通知投递失败（不影响投稿入库）: {}", error.getMessage());
+                log.warn("投稿邮件通知投递失败（不影响投稿入库）: {}", error.toString());
                 return Mono.empty();
             });
     }
 
     /**
-     * 异步投递驳回通知给投稿人（发到其填写的邮箱），永不抛错。
+     * 驳回通知：发到投稿人填写的邮箱，永不抛错。
      */
     public Mono<Void> notifyRejectedAsync(Submission submission, String reason) {
         return Mono.defer(() -> publishRejected(submission, reason))
             .subscribeOn(Schedulers.boundedElastic())
             .timeout(NOTIFY_TIMEOUT)
             .onErrorResume(error -> {
-                log.warn("投稿驳回邮件通知投递失败: {}", error.getMessage());
+                log.warn("投稿驳回邮件通知投递失败: {}", error.toString());
                 return Mono.empty();
             });
     }
 
-    private Mono<Void> publish(Submission submission) {
+    /**
+     * 采纳通知：发到投稿人填写的邮箱，永不抛错。
+     *
+     * @param submission 被采纳的投稿（联系方式用于定位收件人）
+     * @param postName 采纳生成的文章名，用于拼控制台编辑地址
+     */
+    public Mono<Void> notifyAcceptedAsync(Submission submission, String postName) {
+        return Mono.defer(() -> publishAccepted(submission, postName))
+            .subscribeOn(Schedulers.boundedElastic())
+            .timeout(NOTIFY_TIMEOUT)
+            .onErrorResume(error -> {
+                log.warn("投稿采纳邮件通知投递失败: {}", error.toString());
+                return Mono.empty();
+            });
+    }
+
+    /**
+     * 收纳（标记已处理）通知：发到投稿人填写的邮箱，永不抛错。
+     */
+    public Mono<Void> notifyDoneAsync(Submission submission) {
+        return Mono.defer(() -> publishDone(submission))
+            .subscribeOn(Schedulers.boundedElastic())
+            .timeout(NOTIFY_TIMEOUT)
+            .onErrorResume(error -> {
+                log.warn("投稿收纳邮件通知投递失败: {}", error.toString());
+                return Mono.empty();
+            });
+    }
+
+    private Mono<Void> publishNew(Submission submission) {
         var spec = submission.getSpec();
-        var subject = Reason.Subject.builder()
-            .apiVersion(submission.getApiVersion())
-            .kind(submission.getKind())
-            .name(submission.getMetadata().getName())
-            .title(spec == null ? "新投稿" : spec.getTitle())
-            .build();
+        var subject = subjectOf(submission, spec == null ? "新投稿" : nullToEmpty(spec.getTitle()));
+        var type = spec == null || spec.getType() == null ? "article" : spec.getType();
+        var attributes = new HashMap<String, Object>();
+        attributes.put("title", spec == null ? "" : nullToEmpty(spec.getTitle()));
+        attributes.put("author", spec == null ? "" : nullToEmpty(spec.getAuthor()));
+        attributes.put("contact", spec == null ? "" : nullToEmpty(spec.getContact()));
+        attributes.put("content", spec == null ? "" : nullToEmpty(spec.getContent()));
+        attributes.put("type", typeText(type));
+        attributes.put("url", spec == null ? "" : nullToEmpty(spec.getUrl()));
+        attributes.put("manageUrl",
+            externalLinkProcessor.processLink("/console/plugins/PluginPostSignature"));
+        return staffEmails().flatMap(emails ->
+            emitTo(emails, SUBMISSION_REASON, subject, attributes));
+    }
 
-        var attributes = Map.<String, Object>of(
-            "title", spec == null ? "" : spec.getTitle(),
-            "author", spec == null || spec.getAuthor() == null ? "" : spec.getAuthor(),
-            "contact", spec == null || spec.getContact() == null ? "" : spec.getContact(),
-            "content", spec == null ? "" : spec.getContent(),
-            "manageUrl", externalLinkProcessor.processLink("/console/plugins/PluginPostSignature"),
-            RECEIPT_EMAIL_ATTR, RECEIVE_EMAIL
-        );
-
-        return subscribe(RECEIVE_EMAIL, SUBMISSION_REASON)
-            .then(notificationReasonEmitter.emit(SUBMISSION_REASON, builder -> builder
-                .author(UserIdentity.anonymousWithEmail(RECEIVE_EMAIL))
-                .subject(subject)
-                .attributes(attributes)
-            ));
+    /** 给投稿人发「投稿已收到」回执；联系方式不是邮箱就跳过。 */
+    private Mono<Void> receipt(Submission submission) {
+        var spec = submission.getSpec();
+        var contact = spec == null ? null : spec.getContact();
+        return notifySubmitterEnabled()
+            .filter(Boolean::booleanValue)
+            .filter(enabled -> isEmail(contact))
+            .flatMap(enabled -> {
+                var subject = subjectOf(submission,
+                    "投稿回执：" + nullToEmpty(spec.getTitle()));
+                var type = spec.getType() == null ? "article" : spec.getType();
+                var attributes = new HashMap<String, Object>();
+                attributes.put("title", nullToEmpty(spec.getTitle()));
+                attributes.put("type", typeText(type));
+                return emitTo(List.of(contact.trim()), SUBMISSION_RECEIVED_REASON,
+                    subject, attributes);
+            })
+            .then();
     }
 
     private Mono<Void> publishRejected(Submission submission, String reason) {
         var spec = submission.getSpec();
-        var title = spec == null ? "" : spec.getTitle();
-        var subject = Reason.Subject.builder()
+        var title = spec == null ? "" : nullToEmpty(spec.getTitle());
+        var subject = subjectOf(submission, "投稿结果通知：" + title);
+        var attributes = new HashMap<String, Object>();
+        attributes.put("title", title);
+        attributes.put("reason", nullToEmpty(reason));
+        return submitterEmails(submission).flatMap(emails ->
+            emitTo(emails, SUBMISSION_REJECTED_REASON, subject, attributes));
+    }
+
+    private Mono<Void> publishAccepted(Submission submission, String postName) {
+        var spec = submission.getSpec();
+        var subject = subjectOf(submission, "投稿结果通知：稿件已采纳");
+        var attributes = new HashMap<String, Object>();
+        attributes.put("title", spec == null ? "" : nullToEmpty(spec.getTitle()));
+        attributes.put("postName", nullToEmpty(postName));
+        return submitterEmails(submission).flatMap(emails ->
+            emitTo(emails, SUBMISSION_ACCEPTED_REASON, subject, attributes));
+    }
+
+    private Mono<Void> publishDone(Submission submission) {
+        var spec = submission.getSpec();
+        var subject = subjectOf(submission, "投稿结果通知：稿件已收纳");
+        var attributes = new HashMap<String, Object>();
+        attributes.put("title", spec == null ? "" : nullToEmpty(spec.getTitle()));
+        attributes.put("postName", spec == null ? "" : nullToEmpty(spec.getPostName()));
+        return submitterEmails(submission).flatMap(emails ->
+            emitTo(emails, SUBMISSION_DONE_REASON, subject, attributes));
+    }
+
+    /**
+     * 投稿人收件人：取其填写的邮箱；不是邮箱（微信 / QQ / 手机）或留空时退回收稿邮箱，
+     * 避免通知彻底丢失。后台关掉「通知投稿人」时返回空流。
+     */
+    private Mono<List<String>> submitterEmails(Submission submission) {
+        var spec = submission.getSpec();
+        var contact = spec == null ? null : spec.getContact();
+        return notifySubmitterEnabled()
+            .flatMap(enabled -> {
+                if (!Boolean.TRUE.equals(enabled)) {
+                    return Mono.<List<String>>just(List.of());
+                }
+                if (isEmail(contact)) {
+                    return Mono.<List<String>>just(List.of(contact.trim()));
+                }
+                return staffEmails();
+            });
+    }
+
+    /**
+     * 逐个收件人「先订阅、再 emit」，一人一条 Reason。
+     *
+     * <p>订阅表达式用本插件自己的 {@code receiptEmail} 属性匹配，而不是拿投稿人填的
+     * {@code contact} 去凑——收件人是固定的，不能跟着投稿内容变。</p>
+     */
+    private Mono<Void> emitTo(List<String> emails, String reasonType,
+        Reason.Subject subject, Map<String, Object> baseAttributes) {
+        var targets = emails == null ? List.<String>of() : emails.stream()
+            .filter(SubmissionMailNotifier::isEmail)
+            .map(String::trim)
+            .distinct()
+            .toList();
+        if (targets.isEmpty()) {
+            return Mono.empty();
+        }
+        return Flux.fromIterable(targets)
+            .concatMap(email -> {
+                var attributes = new HashMap<>(baseAttributes);
+                attributes.put(RECEIPT_EMAIL_ATTR, email);
+                return subscribe(email, reasonType)
+                    .then(notificationReasonEmitter.emit(reasonType, builder -> builder
+                        .author(UserIdentity.anonymousWithEmail(email))
+                        .subject(subject)
+                        .attributes(attributes)))
+                    .then();
+            })
+            .then();
+    }
+
+    private static Reason.Subject subjectOf(Submission submission, String title) {
+        return Reason.Subject.builder()
             .apiVersion(submission.getApiVersion())
             .kind(submission.getKind())
             .name(submission.getMetadata().getName())
-            .title("投稿结果通知：" + title)
+            .title(title)
             .build();
-
-        // 发到投稿人填写的邮箱；若为空则退回收稿邮箱，避免通知丢失。
-        var targetEmail = spec == null || spec.getContact() == null || spec.getContact().isBlank()
-            ? RECEIVE_EMAIL : spec.getContact();
-
-        var attributes = Map.<String, Object>of(
-            "title", title,
-            "reason", reason == null ? "" : reason,
-            RECEIPT_EMAIL_ATTR, targetEmail
-        );
-
-        return subscribe(targetEmail, SUBMISSION_REJECTED_REASON)
-            .then(notificationReasonEmitter.emit(SUBMISSION_REJECTED_REASON, builder -> builder
-                .author(UserIdentity.anonymousWithEmail(targetEmail))
-                .subject(subject)
-                .attributes(attributes)
-            ));
     }
 
     /**
      * 先把「这个邮箱 + 这个 reasonType」注册成订阅者，再 emit 才有收件人。
-     *
-     * <p>表达式用本插件自己的 {@code receiptEmail} 属性匹配，而不是拿投稿人填的
-     * {@code contact} 去凑——收稿邮箱是固定的，不能跟着投稿人变。</p>
      */
     private Mono<Void> subscribe(String email, String reasonType) {
         var interestReason = new Subscription.InterestReason();
@@ -151,5 +340,34 @@ public class SubmissionMailNotifier {
 
     private static String escapeExpressionValue(String value) {
         return String.valueOf(value).replace("'", "''");
+    }
+
+    static boolean isEmail(String value) {
+        return value != null && EMAIL_PATTERN.matcher(value.trim()).matches();
+    }
+
+    /** 逗号 / 分号 / 空白分隔的多邮箱解析，只保留合法邮箱。 */
+    static List<String> parseEmails(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return List.of();
+        }
+        return Stream.of(raw.split("[,;\\s]+"))
+            .map(String::trim)
+            .filter(SubmissionMailNotifier::isEmail)
+            .distinct()
+            .toList();
+    }
+
+    private static String nullToEmpty(String value) {
+        return value == null ? "" : value;
+    }
+
+    static String typeText(String type) {
+        return switch (type == null ? "" : type) {
+            case "idea" -> "想法/选题";
+            case "link" -> "链接推荐";
+            case "resource" -> "资源推荐";
+            default -> "文章";
+        };
     }
 }

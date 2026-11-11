@@ -1,7 +1,7 @@
 <script lang="ts" setup>
 import { ref } from "vue";
-import { Toast, VButton, VModal, VSpace } from "@halo-dev/components";
-import { rejectSubmission, updateSubmissionStatus } from "@/api/submissions";
+import { Dialog, Toast, VButton, VModal, VSpace } from "@halo-dev/components";
+import { acceptSubmission, rejectSubmission, updateSubmissionStatus } from "@/api/submissions";
 import type { Submission } from "@/types/submission";
 
 const props = defineProps<{
@@ -12,6 +12,7 @@ const props = defineProps<{
 
 const rejecting = ref(false);
 const rejectReason = ref("");
+const accepting = ref(false);
 
 function close() {
   props.onClose();
@@ -21,15 +22,32 @@ function sourceText(source?: string): string {
   return source === "email" ? "邮箱投稿" : "网站投稿";
 }
 
+function typeText(type?: string): string {
+  return type === "idea"
+    ? "想法/选题"
+    : type === "link"
+      ? "链接推荐"
+      : type === "resource"
+        ? "资源推荐"
+        : "文章";
+}
+
 function statusText(status?: string): string {
-  return status === "DONE" ? "已处理" : status === "REJECTED" ? "已驳回" : status === "PENDING" ? "待处理" : status || "未知";
+  return status === "DONE"
+    ? "已处理"
+    : status === "REJECTED"
+      ? "已驳回"
+      : status === "APPROVED"
+        ? "已采纳"
+        : status === "PENDING"
+          ? "待处理"
+          : status || "未知";
 }
 
 async function markDone() {
   try {
     await updateSubmissionStatus(
       props.submission.metadata.name,
-      props.submission,
       props.submission.spec.status === "DONE" ? "PENDING" : "DONE"
     );
     Toast.success(props.submission.spec.status === "DONE" ? "已恢复为待处理" : "已标记为已处理");
@@ -39,6 +57,30 @@ async function markDone() {
     console.error("更新投稿状态失败", error);
     Toast.error("操作失败，请稍后重试");
   }
+}
+
+function doAccept() {
+  Dialog.info({
+    title: "采纳这篇投稿？",
+    description: "将按投稿内容生成一篇未发布的文章草稿（含署名与来源关联），并邮件通知投稿人。你可随时在「文章」里编辑或删除该草稿。",
+    confirmType: "primary",
+    onConfirm: async () => {
+      accepting.value = true;
+      try {
+        const result = await acceptSubmission(props.submission.metadata.name);
+        Toast.success(`已采纳，文章草稿已生成（${result.postName.slice(0, 8)}…）`);
+        props.onChanged();
+        close();
+      } catch (error) {
+        const message = (error as { response?: { data?: { detail?: string; message?: string } } })
+          ?.response?.data;
+        console.error("采纳投稿失败", error);
+        Toast.error(message?.detail || message?.message || "采纳失败，请稍后重试");
+      } finally {
+        accepting.value = false;
+      }
+    },
+  });
 }
 
 async function doReject() {
@@ -84,8 +126,20 @@ async function doReject() {
           <span>{{ sourceText(submission.spec.source) }}</span>
         </div>
         <div class="submission-detail__meta-item">
+          <span class="label">类型</span>
+          <span>{{ typeText(submission.spec.type) }}</span>
+        </div>
+        <div class="submission-detail__meta-item">
           <span class="label">状态</span>
           <span>{{ statusText(submission.spec.status) }}</span>
+        </div>
+        <div v-if="submission.spec.url" class="submission-detail__meta-item">
+          <span class="label">推荐链接</span>
+          <a :href="submission.spec.url" target="_blank" rel="noopener noreferrer">{{ submission.spec.url }}</a>
+        </div>
+        <div v-if="submission.spec.postName" class="submission-detail__meta-item">
+          <span class="label">关联文章</span>
+          <a :href="`/console/posts?name=${submission.spec.postName}`" target="_self">{{ submission.spec.postName }}</a>
         </div>
       </div>
       <div class="submission-detail__content">{{ submission.spec.content }}</div>
@@ -108,6 +162,14 @@ async function doReject() {
         <VButton type="secondary" @click="close">关闭</VButton>
         <VButton
           v-if="submission.spec.status === 'PENDING'"
+          type="primary"
+          :loading="accepting"
+          @click="doAccept"
+        >
+          采纳并生成草稿
+        </VButton>
+        <VButton
+          v-if="submission.spec.status === 'PENDING'"
           type="danger"
           :loading="rejecting"
           @click="doReject"
@@ -115,8 +177,8 @@ async function doReject() {
           驳回并通知
         </VButton>
         <VButton
-          v-else
-          :type="submission.spec.status === 'DONE' ? 'secondary' : 'primary'"
+          v-if="submission.spec.status !== 'PENDING'"
+          :type="submission.spec.status === 'DONE' ? 'secondary' : 'default'"
           @click="markDone"
         >
           {{ submission.spec.status === "DONE" ? "恢复为待处理" : "标记已处理" }}

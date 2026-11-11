@@ -1,0 +1,38 @@
+apiVersion: v1alpha1
+kind: Setting
+metadata:
+  name: plugin-post-signature-settings
+spec:
+  forms:
+    - group: submission
+      label: 投稿
+      formSchema:
+        - $formkit: email
+          name: receiveEmail
+          key: receiveEmail
+          label: 收稿邮箱
+          help: 有新投稿时通知发到该邮箱；多个用英文逗号分隔。留空则回退默认 support@nucma.cn
+          value: support@nucma.cn
+        - $formkit: email
+          name: adminEmail
+          key: adminEmail
+          label: 管理员抄送邮箱
+          help: 与收稿邮箱一起收「新投稿」通知；多个用英文逗号分隔。留空则回退默认 admin@nucma.cn
+          value: admin@nucma.cn
+        - $formkit: checkbox
+          name: notifySubmitter
+          key: notifySubmitter
+          label: 通知投稿人
+          help: 投稿后给投稿人邮箱发「已收到」回执；采纳 / 驳回 / 收纳后发结果通知
+          value: true
+---
+apiVersion: v1alpha1
+kind: ConfigMap
+metadata:
+  name: plugin-post-signature-configmap
+data:
+  # Halo 2.27 的插件 ConfigMap 每个分组的 value 必须是 JSON 字符串：
+  # DefaultReactiveSettingFetcher 走 Jackson 解析，写成 YAML 块会 parse 失败 →
+  # fetch 报错 → 后台「投稿」设置全体回落默认值（曾被静默吞掉，表现为改配置没反应）。
+  submission: |
+    {"receiveEmail":"support@nucma.cn","adminEmail":"admin@nucma.cn","notifySubmitter":true}

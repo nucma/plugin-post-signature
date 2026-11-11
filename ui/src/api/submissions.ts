@@ -24,25 +24,22 @@ export async function listSubmissions(
 }
 
 /**
- * 更新投稿状态（PENDING / DONE）。返回最新 version 交给调用方刷新。
+ * 更新投稿处理状态。
+ *
+ * <p>走后台动作端点而不是直接 PUT 扩展资源：标记已处理（DONE）时要给投稿人发
+ * 「已收纳」通知，PUT 改字段不会触发任何服务端副作用，邮件就发不出去。
+ * 恢复为待处理（PENDING）是撤销动作，不发通知。</p>
  */
 export async function updateSubmissionStatus(
   name: string,
-  submission: Submission,
   status: string
-): Promise<Submission> {
-  const { data } = await axiosInstance.put(
-    `${BASE_URL}/${name}`,
-    {
-      ...submission,
-      spec: {
-        ...submission.spec,
-        status,
-      },
-    },
+): Promise<void> {
+  const action = status === "DONE" ? "done" : "pending";
+  await axiosInstance.post(
+    `${BASE_URL}/${name}/${action}`,
+    {},
     { headers: { "Content-Type": "application/json" } }
   );
-  return data as Submission;
 }
 
 /**
@@ -65,4 +62,20 @@ export async function rejectSubmission(
     { headers: { "Content-Type": "application/json" } }
   );
   return data as Submission;
+}
+
+/**
+ * 采纳投稿：生成文章草稿并回填关联（spec.postName），通知投稿人。
+ */
+export async function acceptSubmission(name: string): Promise<{
+  name: string;
+  postName: string;
+  status: string;
+}> {
+  const { data } = await axiosInstance.post(
+    `${BASE_URL}/${name}/accept`,
+    {},
+    { headers: { "Content-Type": "application/json" } }
+  );
+  return data;
 }

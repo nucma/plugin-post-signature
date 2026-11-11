@@ -33,6 +33,7 @@ const detail = ref<Submission | undefined>(undefined);
 const statusOptions = [
   { label: "全部状态", value: undefined },
   { label: "待处理", value: "PENDING" },
+  { label: "已采纳", value: "APPROVED" },
   { label: "已处理", value: "DONE" },
   { label: "已驳回", value: "REJECTED" },
 ];
@@ -49,9 +50,11 @@ function statusText(status?: string): string {
     ? "已处理"
     : status === "REJECTED"
       ? "已驳回"
-      : status === "PENDING"
-        ? "待处理"
-        : status || "未知";
+      : status === "APPROVED"
+        ? "已采纳"
+        : status === "PENDING"
+          ? "待处理"
+          : status || "未知";
 }
 
 function statusState(status?: string): "success" | "warning" | "error" | "default" {
@@ -59,9 +62,21 @@ function statusState(status?: string): "success" | "warning" | "error" | "defaul
     ? "success"
     : status === "REJECTED"
       ? "error"
-      : status === "PENDING"
-        ? "warning"
-        : "default";
+      : status === "APPROVED"
+        ? "success"
+        : status === "PENDING"
+          ? "warning"
+          : "default";
+}
+
+function typeText(type?: string): string {
+  return type === "idea"
+    ? "想法/选题"
+    : type === "link"
+      ? "链接推荐"
+      : type === "resource"
+        ? "资源推荐"
+        : "文章";
 }
 
 function sourceText(source?: string): string {
@@ -99,7 +114,6 @@ async function markDone(submission: Submission) {
   try {
     await updateSubmissionStatus(
       submission.metadata.name,
-      submission,
       submission.spec.status === "DONE" ? "PENDING" : "DONE"
     );
     Toast.success(submission.spec.status === "DONE" ? "已恢复为待处理" : "已标记为已处理");
@@ -175,7 +189,7 @@ function closeDetail() {
         <template #start>
           <VEntityField
             :title="submission.spec.title"
-            :description="[submission.spec.author || '未填写署名', sourceText(submission.spec.source)].join(' · ')"
+            :description="[submission.spec.author || '未填写署名', typeText(submission.spec.type), sourceText(submission.spec.source), submission.spec.postName ? '草稿 ' + submission.spec.postName.slice(0, 8) + '…' : null].filter(Boolean).join(' · ')"
             class=":uno: min-w-0 max-w-[32rem] cursor-pointer"
             @click="openDetail(submission)"
           />
