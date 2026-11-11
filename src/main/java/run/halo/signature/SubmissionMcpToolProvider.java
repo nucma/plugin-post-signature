@@ -273,7 +273,7 @@ public class SubmissionMcpToolProvider implements McpToolProvider {
         return content;
     }
 
-    private Mono<McpToolResult> doReject(Map<String, Object> args) {
+    Mono<McpToolResult> doReject(Map<String, Object> args) {
         var name = requireString(args, "name");
         var reason = stringArg(args, "reason");
         if (reason != null && reason.length() > 500) {
@@ -290,7 +290,11 @@ public class SubmissionMcpToolProvider implements McpToolProvider {
                 }
                 spec.setStatus("REJECTED");
                 return client.update(submission)
-                    .thenReturn(submission);
+                    // 与后台按钮同一套行为：驳回必须给投稿人发信，否则同一业务动作
+                    // 在 MCP 与后台两条链路上表现不一致。通知器内部吞异常，不会把工具调用搞挂。
+                    .flatMap(updated -> mailNotifier
+                        .notifyRejectedAsync(updated, reason)
+                        .thenReturn(updated));
             })
             .map(updated -> McpToolResult.success(
                 Map.<String, Object>of("name", updated.getMetadata().getName(),
@@ -298,11 +302,15 @@ public class SubmissionMcpToolProvider implements McpToolProvider {
                 "Submission rejected"));
     }
 
-    private Mono<McpToolResult> doAccept(Map<String, Object> args) {
+    Mono<McpToolResult> doAccept(Map<String, Object> args) {
         var name = requireString(args, "name");
         return currentUsername()
             .defaultIfEmpty("admin")
             .flatMap(operator -> acceptService.accept(name, operator))
+            // acceptService 只回结果对象，联系方式等最新值要重取后再发采纳通知。
+            .flatMap(result -> client.fetch(Submission.class, name)
+                .flatMap(latest -> mailNotifier.notifyAcceptedAsync(latest, result.postName()))
+                .thenReturn(result))
             .map(result -> McpToolResult.success(
                 Map.<String, Object>of("name", result.submissionName(),
                     "postName", result.postName(),

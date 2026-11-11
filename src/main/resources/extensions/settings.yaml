@@ -11,13 +11,31 @@ spec:
           name: receiveEmail
           key: receiveEmail
           label: 收稿邮箱
-          help: 有新投稿时通知发到该邮箱；留空则回退默认 support@nucma.cn
+          help: 有新投稿时通知发到该邮箱；多个用英文逗号分隔。留空则回退默认 support@nucma.cn
           value: support@nucma.cn
+        - $formkit: email
+          name: adminEmail
+          key: adminEmail
+          label: 管理员抄送邮箱
+          help: 与收稿邮箱一起收「新投稿」通知；多个用英文逗号分隔。留空则回退默认 admin@nucma.cn
+          value: admin@nucma.cn
         - $formkit: checkbox
           name: notifySubmitter
           key: notifySubmitter
           label: 通知投稿人
-          help: 采纳 / 驳回后给投稿人填写的邮箱发结果通知
+          help: 投稿后给投稿人邮箱发「已收到」回执；采纳 / 驳回 / 收纳后发结果通知
+          value: true
+        - $formkit: checkbox
+          name: submitByEmail
+          key: submitByEmail
+          label: 邮件投稿
+          help: 关闭后在投稿页隐藏「邮箱投稿」卡片；已投到邮箱的稿件不受影响
+          value: true
+        - $formkit: checkbox
+          name: submitByWeb
+          key: submitByWeb
+          label: 网站投稿（在线表单）
+          help: 关闭后在投稿页隐藏在线表单，并拒绝接口提交；只留邮件投稿时用
           value: true
 
 # 不要再在这里声明同名 ConfigMap（plugin-post-signature-configmap）作为默认值。
