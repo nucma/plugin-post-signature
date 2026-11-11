@@ -48,7 +48,6 @@ async function markDone() {
   try {
     await updateSubmissionStatus(
       props.submission.metadata.name,
-      props.submission,
       props.submission.spec.status === "DONE" ? "PENDING" : "DONE"
     );
     Toast.success(props.submission.spec.status === "DONE" ? "已恢复为待处理" : "已标记为已处理");

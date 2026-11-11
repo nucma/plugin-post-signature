@@ -114,7 +114,6 @@ async function markDone(submission: Submission) {
   try {
     await updateSubmissionStatus(
       submission.metadata.name,
-      submission,
       submission.spec.status === "DONE" ? "PENDING" : "DONE"
     );
     Toast.success(submission.spec.status === "DONE" ? "已恢复为待处理" : "已标记为已处理");

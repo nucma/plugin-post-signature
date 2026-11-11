@@ -4,6 +4,37 @@
 
 ---
 
+## [0.0.8] - 2026-11-12
+
+*影响面：合入 cqxql 分支的投稿通知链路改造（管理员抄送 / 多收件人 / 投稿回执 / 收纳通知 / 后台动作端点），并新增「投稿方式」开关。既有划线、署名、投稿数据不受影响；接口只增不改。*
+
+### 新增（中）
+
+- **管理员抄送**：新投稿通知由「只发收稿邮箱」改为「收稿邮箱 + 管理员抄送邮箱」，新增设置项 `adminEmail`（默认 `admin@nucma.cn`）。`receiveEmail` 与 `adminEmail` 均支持英文逗号分隔多个地址，逐个去重后分别投递；任一字段为空各自回退默认值，保证一定有人收到。
+- **投稿回执**：投稿人联系方式是邮箱时，提交成功后立即回信「投稿已收到」（新增 `submission-received` ReasonType + 模板），受「通知投稿人」开关控制；联系方式是微信 / QQ / 手机等非邮箱形态时自动跳过。
+- **收纳通知**：新增 `POST /submissions/{name}/done`（标记已处理并通知投稿人，新增 `submission-done` ReasonType + 模板）与 `POST /submissions/{name}/pending`（恢复待处理，不发信）。后台「标记已处理 / 恢复为待处理」由直接 PUT 扩展资源改为调用这两个端点——PUT 改字段不触发服务端副作用，这正是原「收纳不发信」的直接原因。
+- **后台动作端点**：新增 `SubmissionAdminEndpoint`，集中承载 `/submissions/{name}/reject|accept|done|pending` 四个动作，均带 RBAC 校验。
+- **投稿方式开关**：新增 `submitByEmail` / `submitByWeb` 两个设置项（默认均开启）。关闭「网站投稿」后投稿页隐藏在线表单，且 `POST /submissions` 在参数校验前直接返回 403；关闭「邮件投稿」只影响投稿页展示，已发到收稿邮箱的稿件不受影响。
+- **投稿方式查询接口**：新增公开 `GET /plugins/PluginPostSignature/submit-channels`，返回 `{"email":true,"web":true}`，供主题投稿页按开关显隐两张卡片；设置读取失败时按两者都开启返回，避免投稿页因配置异常变空白。
+
+### 修复（严重）
+
+- **多收件人写到同一条 Reason 里会丢信**：订阅表达式按 `props.receiptEmail` 匹配，一条 Reason 只能带一个收件邮箱。现改为「一人一条 Reason」，逐个 `subscribe` 后再 `emit`。
+- **通知链路阻塞提交请求**：公开提交端点对 `notifyAsync` 只发起不等待（`subscribe` 后立即返回），SMTP 抖动不再拖慢访客；失败已在通知器内部吞掉记日志，投稿照常入库。
+
+### 修复（小）
+
+- **MCP 与后台同源**：`reject_submission` / `accept_submission` 补上邮件通知（状态落库后 `flatMap` 到通知器），管理员用 MCP 驳回 / 采纳时投稿人同样收到信，不再出现「点按钮发信、走 MCP 不发信」的差异。单测 3 例覆盖（驳回发信 / 非法状态不发信 / 采纳发信）。
+- **保留 0.0.7 的 `editUrl`**：采纳通知继续携带文章编辑器直达链接与「去编辑草稿」按钮。
+- **保留 0.0.7 的 `send_test_mail`**：MCP 测试邮件工具与 `mailNotifier` 注入不受本次合并影响。
+
+### 说明
+
+- 合并 `origin/cqxql` 时**剔除**了它夹带的两个回退：① `extensions/settings.yaml` 末尾重新声明的同名 ConfigMap（0.0.7 已定位的插件启动 `FAILED` 根因，`OptimisticLockingFailureException (version '0')`）；② `plugin.yaml` 的 `displayName` / `description` 降级。两者均保持 main 现状。
+- `SubmissionMcpToolProvider` 保持 main 版骨架（保住 0.0.7 的 `send_test_mail`），但补入了 cqxql 的驳回 / 采纳发信（见上）。测试期新增 `testImplementation 'run.halo.mcpserver:api:1.3.0'`，仅为实例化 Provider 做断言，不改变生产依赖口径（生产仍是 compileOnly）。
+
+---
+
 ## [0.0.7] - 2026-11-11
 
 *影响面：投稿后台命名、邮件链路修复、MCP 测试邮件语义、划线分裂去重任务、插件设置默认值修正。无接口契约变化；既有划线/署名/投稿数据不受影响。*

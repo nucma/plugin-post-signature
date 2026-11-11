@@ -28,6 +28,12 @@ rules:
     resources: [ "plugins/submissions" ]
     resourceNames: [ "PluginPostSignature" ]
     verbs: [ "create" ]
+  # 投稿方式开关（游客可读）：投稿页据此显隐「邮箱投稿」卡片与在线表单
+  # GET /plugins/PluginPostSignature/submit-channels -> resource=plugins/submit-channels, verb=get
+  - apiGroups: [ "api.plugin.halo.run" ]
+    resources: [ "plugins/submit-channels" ]
+    resourceNames: [ "PluginPostSignature" ]
+    verbs: [ "get" ]
 ---
 apiVersion: v1alpha1
 kind: Role
@@ -66,7 +72,10 @@ rules:
     verbs: [ "update", "delete", "deletecollection" ]
   # 驳回端点：POST /apis/signature.plugin.halo.run/v1alpha1/submissions/{name}/reject
   # 采纳端点：POST /apis/signature.plugin.halo.run/v1alpha1/submissions/{name}/accept
+  # 收纳端点：POST /apis/signature.plugin.halo.run/v1alpha1/submissions/{name}/done
+  # 恢复端点：POST /apis/signature.plugin.halo.run/v1alpha1/submissions/{name}/pending
   # （管理动作走 CRD 域，不进公开端点；见 SubmissionAdminEndpoint）
   - apiGroups: [ "signature.plugin.halo.run" ]
-    resources: [ "submissions/reject", "submissions/accept" ]
+    resources: [ "submissions/reject", "submissions/accept", "submissions/done",
+                 "submissions/pending" ]
     verbs: [ "create" ]

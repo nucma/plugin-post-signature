@@ -24,12 +24,13 @@ import run.halo.app.plugin.ApiVersion;
  * <ul>
  *   <li>{@code POST /submissions/{name}/reject} 驳回一篇投稿并邮件通知投稿人。</li>
  *   <li>{@code POST /submissions/{name}/accept} 采纳投稿：生成文章草稿并回填关联。</li>
+ *   <li>{@code POST /submissions/{name}/done} 标记已处理并邮件通知投稿人。</li>
+ *   <li>{@code POST /submissions/{name}/pending} 恢复为待处理，不发通知。</li>
  * </ul>
  *
- * <p>列表与详情走 CRD 标准 CRUD（{@code GET /submissions}），状态更新走
- * {@code PUT /submissions/{name}}——都由 Halo 按扩展自动暴露，这里只补
- * 「驳回 / 采纳」这类带副作用的动作。拒绝匿名：CRD 域不在 anonymous 聚合内，
- * 只有绑定了投稿管理角色的用户可调。</p>
+ * <p>列表与详情走 CRD 标准 CRUD（{@code GET /submissions}）；状态变更一律走上面四个
+ * 动作端点——直接 PUT 扩展资源不会触发任何服务端副作用（邮件发不出去）。
+ * 拒绝匿名：CRD 域不在 anonymous 聚合内，只有绑定了投稿管理角色的用户可调。</p>
  *
  * <p>不放在 {@link SubmissionPublicEndpoint}（api.plugin.halo.run 公开端点）——
  * 公开端点是匿名可达的，管理动作混进去只能靠 RBAC 挡，多一分暴露面就多一分风险。</p>
@@ -57,6 +58,14 @@ public class SubmissionAdminEndpoint implements CustomEndpoint {
             .POST("/submissions/{name}/accept", this::acceptSubmission,
                 builder -> builder.operationId("AcceptSubmission")
                     .description("Accept a submission and create a draft post (admin)")
+                    .tag(tag))
+            .POST("/submissions/{name}/done", this::doneSubmission,
+                builder -> builder.operationId("DoneSubmission")
+                    .description("Mark a submission as handled and notify the author (admin)")
+                    .tag(tag))
+            .POST("/submissions/{name}/pending", this::pendingSubmission,
+                builder -> builder.operationId("ReopenSubmission")
+                    .description("Move a submission back to pending without notifying (admin)")
                     .tag(tag))
             .build();
     }
@@ -144,6 +153,73 @@ public class SubmissionAdminEndpoint implements CustomEndpoint {
                 return ServerResponse.status(500)
                     .contentType(MediaType.APPLICATION_JSON)
                     .bodyValue(new ErrorResponse("采纳失败，请稍后重试"));
+            });
+    }
+
+    /**
+     * 收纳投稿：状态置 DONE，并给投稿人发「已收纳」通知。
+     *
+     * <p>已驳回的稿件不允许再收纳（状态翻转会重复发信）；已经是 DONE 的幂等返回，不重复发信。</p>
+     */
+    private Mono<ServerResponse> doneSubmission(ServerRequest request) {
+        var name = request.pathVariable("name");
+        return client.fetch(Submission.class, name)
+            .switchIfEmpty(Mono.error(new IllegalArgumentException("投稿不存在或已被删除")))
+            .flatMap(submission -> {
+                var spec = submission.getSpec();
+                if (spec == null) {
+                    return Mono.error(new IllegalArgumentException("投稿数据异常"));
+                }
+                if ("REJECTED".equals(spec.getStatus())) {
+                    return Mono.error(new IllegalArgumentException(
+                        "已驳回的投稿不能标记为已处理，请先恢复为待处理"));
+                }
+                if ("DONE".equals(spec.getStatus())) {
+                    return Mono.just(submission);
+                }
+                spec.setStatus("DONE");
+                return client.update(submission)
+                    .flatMap(updated -> mailNotifier.notifyDoneAsync(updated)
+                        .thenReturn(updated));
+            })
+            .flatMap(updated -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new RejectResponse(name, "DONE")))
+            .onErrorResume(IllegalArgumentException.class, e -> ServerResponse.badRequest()
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorResponse(e.getMessage())))
+            .onErrorResume(error -> {
+                log.error("标记投稿已处理失败", error);
+                return ServerResponse.status(500)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(new ErrorResponse("操作失败，请稍后重试"));
+            });
+    }
+
+    /**
+     * 恢复为待处理：状态置回 PENDING，不发通知（管理员误点的撤销动作）。
+     */
+    private Mono<ServerResponse> pendingSubmission(ServerRequest request) {
+        var name = request.pathVariable("name");
+        return client.fetch(Submission.class, name)
+            .switchIfEmpty(Mono.error(new IllegalArgumentException("投稿不存在或已被删除")))
+            .flatMap(submission -> {
+                var spec = submission.getSpec();
+                if (spec == null) {
+                    return Mono.error(new IllegalArgumentException("投稿数据异常"));
+                }
+                spec.setStatus("PENDING");
+                return client.update(submission);
+            })
+            .flatMap(updated -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new RejectResponse(name, "PENDING")))
+            .onErrorResume(IllegalArgumentException.class, e -> ServerResponse.badRequest()
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorResponse(e.getMessage())))
+            .onErrorResume(error -> {
+                log.error("恢复投稿为待处理失败", error);
+                return ServerResponse.status(500)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(new ErrorResponse("操作失败，请稍后重试"));
             });
     }
 
