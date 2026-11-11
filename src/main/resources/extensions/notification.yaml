@@ -63,3 +63,7 @@ spec:
     - name: postName
       type: string
       description: "生成的文章名"
+    - name: editUrl
+      type: string
+      optional: false
+      description: "文章编辑器链接"

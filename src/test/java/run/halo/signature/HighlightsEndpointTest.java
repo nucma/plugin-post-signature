@@ -1,6 +1,7 @@
 package run.halo.signature;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -22,6 +23,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.data.domain.Sort;
 import org.springframework.web.reactive.function.server.ServerRequest;
 import org.springframework.web.reactive.function.server.ServerResponse;
@@ -188,6 +190,102 @@ class HighlightsEndpointTest {
         assertThat(spec.getText()).isEqualTo("新文本");
         assertThat(spec.getSigners()).containsOnly("sign-1");
         assertThat(spec.getCreatedAt()).isNotBlank();
+    }
+
+    /* ---------- L4：submit 的 signer 更新重试与删除兜底 ---------- */
+
+    @Test
+    @DisplayName("L4：addSigner 更新乐观锁冲突有界重试后成功，不重复创建记录")
+    void addSignerRetriesOnOptimisticLockConflict() {
+        var record = highlight("hl-x", "post-1", "文本", "sign-0");
+        when(client.listAll(eq(Highlight.class), any(ListOptions.class), any(Sort.class)))
+            .thenReturn(Flux.just(record));
+        when(client.fetch(Highlight.class, "hl-x")).thenReturn(Mono.just(record));
+        when(client.update(any(Highlight.class)))
+            .thenReturn(Mono.error(new OptimisticLockingFailureException("conflict")))
+            .thenReturn(Mono.error(new OptimisticLockingFailureException("conflict")))
+            .thenReturn(Mono.just(record));
+
+        var response = endpoint.submitHighlight(submitRequest("post-1", "文本", "sign-1")).block();
+
+        assertThat(response).isNotNull();
+        assertThat(response.statusCode().value()).isEqualTo(200);
+        verify(client, times(3)).update(any());
+        verify(client, never()).create(any(Highlight.class));
+        assertThat(record.getSpec().getSigners()).contains("sign-1");
+    }
+
+    @Test
+    @DisplayName("L4：重试耗尽且记录仍存在时向上报错，不重建记录")
+    void exhaustedRetriesKeepErrorWhenRecordStillExists() {
+        var record = highlight("hl-x", "post-1", "文本", "sign-0");
+        when(client.listAll(eq(Highlight.class), any(ListOptions.class), any(Sort.class)))
+            .thenReturn(Flux.just(record));
+        when(client.fetch(Highlight.class, "hl-x")).thenReturn(Mono.just(record));
+        when(client.update(any(Highlight.class)))
+            .thenReturn(Mono.error(new OptimisticLockingFailureException("conflict")));
+
+        assertThatThrownBy(() -> endpoint.submitHighlight(
+            submitRequest("post-1", "文本", "sign-1")).block())
+            .isInstanceOf(OptimisticLockingFailureException.class);
+
+        // 记录还在，说明只是热点冲突：不能靠重建绕过，避免制造重复记录
+        verify(client, never()).create(any(Highlight.class));
+    }
+
+    @Test
+    @DisplayName("L4：更新时记录已被并发删除，findOrCreate 重建后重试一次并成功")
+    void rebuildsWhenRecordDeletedBeforeUpdate() {
+        var record = highlight("hl-x", "post-1", "文本", "sign-0");
+        when(client.listAll(eq(Highlight.class), any(ListOptions.class), any(Sort.class)))
+            .thenReturn(Flux.just(record))
+            .thenReturn(Flux.empty());
+        when(client.fetch(eq(Highlight.class), anyString())).thenReturn(Mono.empty());
+        var created = new AtomicReference<Highlight>();
+        when(client.create(any(Highlight.class))).thenAnswer(invocation -> {
+            created.set(invocation.getArgument(0));
+            return Mono.just(invocation.getArgument(0));
+        });
+        when(client.update(any(Highlight.class)))
+            .thenAnswer(invocation -> Mono.just(invocation.getArgument(0)));
+
+        var response = endpoint.submitHighlight(submitRequest("post-1", "文本", "sign-1")).block();
+
+        assertThat(response).isNotNull();
+        assertThat(response.statusCode().value()).isEqualTo(200);
+        verify(client, times(1)).create(any(Highlight.class));
+        assertThat(created.get().getMetadata().getName()).matches("hl-[0-9a-f]{40}");
+        assertThat(created.get().getSpec().getSigners()).containsOnly("sign-1");
+    }
+
+    @Test
+    @DisplayName("L4：重试耗尽后发现记录已不存在，重建并重试一次")
+    void rebuildsAfterExhaustedRetriesWhenRecordDisappeared() {
+        var record = highlight("hl-old", "post-1", "文本", "sign-0");
+        when(client.listAll(eq(Highlight.class), any(ListOptions.class), any(Sort.class)))
+            .thenReturn(Flux.just(record))
+            .thenReturn(Flux.empty());
+        // 1 次首试 + 3 次重试都能读到记录；hasElement 复查时已被并发删除
+        when(client.fetch(Highlight.class, "hl-old"))
+            .thenReturn(Mono.just(record))
+            .thenReturn(Mono.just(record))
+            .thenReturn(Mono.just(record))
+            .thenReturn(Mono.just(record))
+            .thenReturn(Mono.empty());
+        when(client.create(any(Highlight.class)))
+            .thenAnswer(invocation -> Mono.just(invocation.getArgument(0)));
+        when(client.update(any(Highlight.class))).thenAnswer(invocation -> {
+            var highlight = (Highlight) invocation.getArgument(0);
+            return "hl-old".equals(highlight.getMetadata().getName())
+                ? Mono.error(new OptimisticLockingFailureException("conflict"))
+                : Mono.just(highlight);
+        });
+
+        var response = endpoint.submitHighlight(submitRequest("post-1", "文本", "sign-1")).block();
+
+        assertThat(response).isNotNull();
+        assertThat(response.statusCode().value()).isEqualTo(200);
+        verify(client, times(1)).create(any(Highlight.class));
     }
 
     /* ---------- 测试夹具 ---------- */

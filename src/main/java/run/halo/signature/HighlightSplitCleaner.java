@@ -1,0 +1,272 @@
+package run.halo.signature;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Comparator;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import org.springframework.data.domain.Sort;
+import org.springframework.stereotype.Component;
+
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
+import reactor.util.retry.Retry;
+import run.halo.app.extension.ListOptions;
+import run.halo.app.extension.Metadata;
+import run.halo.app.extension.ReactiveExtensionClient;
+
+/**
+ * 存量「划线分裂」数据去重任务：插件启动后执行一次，幂等，可重复触发。
+ *
+ * <p>背景：0.0.6 之前的 {@code findOrCreate} 在 Halo 的 {@code generateName} 撞唯一键时
+ * 会静默换随机名重建，线上因此留下「同一 {@code postName + text} 却各持部分 signers」
+ * 的分裂记录。修复后的写入已使用确定性 name，但存量记录不会自己合并，需要一次清理。</p>
+ *
+ * <p>分组键与 {@link HighlightsEndpoint#deterministicName(String, String)} 完全一致
+ * （{@code hl-} + SHA-256(postName + '\0' + text) 前 40 位 hex），保证清理出来的
+ * canonical 记录正好是后续写入会命中的那条。</p>
+ *
+ * <p>合并规则：
+ * <ul>
+ *   <li>组内已有确定性 name 记录 → 以它为 canonical，合并其它记录的 signers 后删除冗余；</li>
+ *   <li>组内全是旧随机名 → 以 creationTimestamp 最早的记录为内容基底，新建确定性 name
+ *       记录（合并全组 signers）后删除旧记录；新建撞唯一键时按 findOrCreate 相同的退避重查。</li>
+ * </ul>
+ *
+ * <p>并发安全：合并走「重取最新 → 并集 → 更新（乐观锁重试）」，删除前再重取一次并确认
+ * 该记录的 signers 已被 canonical 全部覆盖，最多重试
+ * {@value #ABSORB_MAX_ATTEMPTS} 次，避免与并发 submit/cancel 抢写时丢签名。</p>
+ *
+ * @since 0.0.7
+ */
+@Slf4j
+@Component
+@RequiredArgsConstructor
+public class HighlightSplitCleaner {
+
+    /** 冗余记录「吸收 + 删除」的最大轮次（并发写入时重新吸收）。 */
+    static final int ABSORB_MAX_ATTEMPTS = 3;
+
+    private final ReactiveExtensionClient client;
+
+    /** 同一进程内防止插件重复启动导致任务并发执行。 */
+    private final AtomicBoolean running = new AtomicBoolean(false);
+
+    /**
+     * 执行一次去重。第二次运行应当零改动（幂等）。
+     */
+    public Mono<CleanupResult> runOnce() {
+        if (!running.compareAndSet(false, true)) {
+            log.info("划线去重任务已在执行，跳过本次触发");
+            return Mono.just(CleanupResult.zero());
+        }
+        return client.listAll(Highlight.class, new ListOptions(), Sort.unsorted())
+            .filter(HighlightSplitCleaner::mergeable)
+            .collectMultimap(HighlightSplitCleaner::deterministicNameOf)
+            .flatMap(groups -> Flux.fromIterable(groups.entrySet())
+                .concatMap(entry -> cleanGroup(entry.getKey(), entry.getValue())
+                    .onErrorResume(error -> {
+                        log.warn("划线去重失败 key={}", entry.getKey(), error);
+                        return Mono.just(CleanupResult.zero());
+                    }))
+                .reduce(CleanupResult.zero(), CleanupResult::plus))
+            .doOnSuccess(result -> {
+                if (!result.isNoop()) {
+                    log.info("划线去重完成：{}", result);
+                }
+            })
+            .doOnError(error -> log.warn("划线去重任务失败（不影响插件运行）", error))
+            .doFinally(signal -> running.set(false));
+    }
+
+    private static boolean mergeable(Highlight highlight) {
+        var spec = highlight.getSpec();
+        return highlight.getMetadata() != null
+            && highlight.getMetadata().getName() != null
+            && spec != null
+            && !isBlank(spec.getPostName())
+            && !isBlank(spec.getText());
+    }
+
+    private static String deterministicNameOf(Highlight highlight) {
+        return HighlightsEndpoint.deterministicName(
+            highlight.getSpec().getPostName(), highlight.getSpec().getText());
+    }
+
+    private Mono<CleanupResult> cleanGroup(String canonicalName, Collection<Highlight> records) {
+        var list = new ArrayList<>(records);
+        var canonical = list.stream()
+            .filter(highlight -> canonicalName.equals(nameOf(highlight)))
+            .findFirst()
+            .orElse(null);
+        if (canonical == null) {
+            // 全组都是旧随机名：以最早记录为基底重建确定性 name 记录。
+            return rebuildGroup(canonicalName, list);
+        }
+        var redundants = list.stream()
+            .filter(highlight -> !canonicalName.equals(nameOf(highlight)))
+            .toList();
+        if (redundants.isEmpty()) {
+            // 只有一条确定性记录：已是终态，不产生任何写操作（幂等重跑走这里）。
+            return Mono.just(CleanupResult.zero());
+        }
+        return mergeSigners(canonicalName, unionSigners(redundants))
+            .flatMap(merged -> absorbAll(canonicalName, redundants))
+            // canonical 在扫描后被并发删掉了：退回重建路径。
+            .switchIfEmpty(Mono.defer(() -> rebuildGroup(canonicalName, list)));
+    }
+
+    private Mono<CleanupResult> rebuildGroup(String canonicalName, List<Highlight> records) {
+        var base = records.stream().min(EARLIEST_FIRST).orElseThrow();
+        var signers = unionSigners(records);
+        var candidate = newCanonical(canonicalName, base, signers);
+        return createCanonical(canonicalName, candidate, signers,
+                HighlightsEndpoint.CREATE_CONFLICT_RETRIES)
+            .flatMap(created -> absorbAll(canonicalName, records))
+            .map(result -> new CleanupResult(1, 1, result.deleted()));
+    }
+
+    /**
+     * 新建确定性记录；撞唯一键（并发 submit 抢先创建）时退避后重查，
+     * 命中则直接并入对方记录——与 {@code findOrCreate} 同一套恢复策略。
+     */
+    private Mono<Highlight> createCanonical(String canonicalName, Highlight candidate,
+        Set<String> signers, int remainingRetries) {
+        return client.create(candidate)
+            .flatMap(created -> mergeSigners(canonicalName, signers))
+            .onErrorResume(HighlightsEndpoint::isCreateConflict, error -> {
+                if (remainingRetries <= 0) {
+                    return Mono.error(error);
+                }
+                return Mono.delay(HighlightsEndpoint.CREATE_CONFLICT_BACKOFF)
+                    .then(Mono.defer(() -> client.fetch(Highlight.class, canonicalName)))
+                    .flatMap(existing -> mergeSigners(canonicalName, signers))
+                    .switchIfEmpty(Mono.defer(() -> createCanonical(canonicalName, candidate,
+                        signers, remainingRetries - 1)));
+            });
+    }
+
+    /** 把冗余记录的 signers 吸收进 canonical，然后由删除前的最新状态校验把关。 */
+    private Mono<CleanupResult> absorbAll(String canonicalName, List<Highlight> redundants) {
+        return Flux.fromIterable(redundants)
+            .map(HighlightSplitCleaner::nameOf)
+            .filter(name -> !canonicalName.equals(name))
+            .concatMap(name -> absorbAndDelete(canonicalName, name, ABSORB_MAX_ATTEMPTS))
+            .then(Mono.just(new CleanupResult(1, 0, redundants.size())));
+    }
+
+    /**
+     * 吸收一条冗余记录并删除。删除前重取最新状态：若并发 submit 又写了新签名，
+     * 重新吸收一轮；轮次耗尽则保留该记录（宁可留着稍后再清，也不丢签名）。
+     */
+    private Mono<Void> absorbAndDelete(String canonicalName, String redundantName, int remaining) {
+        return client.fetch(Highlight.class, redundantName)
+            .switchIfEmpty(Mono.empty())
+            .flatMap(redundant -> mergeSigners(canonicalName, signersOf(redundant))
+                .flatMap(canonical -> client.fetch(Highlight.class, redundantName)
+                    .flatMap(latest -> {
+                        if (!signersOf(canonical).containsAll(signersOf(latest))) {
+                            return remaining <= 0
+                                ? Mono.<Void>empty()
+                                : absorbAndDelete(canonicalName, redundantName, remaining - 1);
+                        }
+                        return client.delete(latest).then();
+                    })
+                    .switchIfEmpty(Mono.empty())))
+            .then();
+    }
+
+    /**
+     * 把 {@code incoming} 并进 canonical 的 signers。无新增时不写库，
+     * 这是「第二次运行零改动」的关键；乐观锁冲突沿用既有重试口径。
+     */
+    private Mono<Highlight> mergeSigners(String canonicalName, Set<String> incoming) {
+        var additions = incoming == null ? Set.<String>of() : new LinkedHashSet<>(incoming);
+        return Mono.defer(() -> client.fetch(Highlight.class, canonicalName)
+                .flatMap(latest -> {
+                    var spec = latest.getSpec();
+                    if (spec == null) {
+                        return Mono.just(latest);
+                    }
+                    var merged = spec.getSigners() == null
+                        ? new LinkedHashSet<String>() : new LinkedHashSet<>(spec.getSigners());
+                    if (!merged.addAll(additions)) {
+                        return Mono.just(latest);
+                    }
+                    spec.setSigners(merged);
+                    return client.update(latest);
+                }))
+            .retryWhen(Retry.backoff(3, Duration.ofMillis(100))
+                .filter(HighlightsEndpoint::isOptimisticLockFailure));
+    }
+
+    private static Highlight newCanonical(String name, Highlight base, Set<String> signers) {
+        var highlight = new Highlight();
+        var metadata = new Metadata();
+        metadata.setName(name);
+        highlight.setMetadata(metadata);
+
+        var baseSpec = base.getSpec();
+        var spec = new Highlight.HighlightSpec();
+        spec.setPostName(baseSpec.getPostName());
+        spec.setText(baseSpec.getText());
+        spec.setStart(baseSpec.getStart());
+        spec.setEnd(baseSpec.getEnd());
+        spec.setCreatedAt(baseSpec.getCreatedAt() == null
+            ? Instant.now().toString() : baseSpec.getCreatedAt());
+        spec.setSigners(new LinkedHashSet<>(signers));
+        highlight.setSpec(spec);
+        return highlight;
+    }
+
+    private static Set<String> unionSigners(Collection<Highlight> records) {
+        var union = new LinkedHashSet<String>();
+        records.forEach(highlight -> union.addAll(signersOf(highlight)));
+        return union;
+    }
+
+    private static Set<String> signersOf(Highlight highlight) {
+        var spec = highlight.getSpec();
+        return spec == null || spec.getSigners() == null
+            ? Set.of() : new LinkedHashSet<>(spec.getSigners());
+    }
+
+    private static String nameOf(Highlight highlight) {
+        return highlight.getMetadata() == null ? null : highlight.getMetadata().getName();
+    }
+
+    private static boolean isBlank(String value) {
+        return value == null || value.isBlank();
+    }
+
+    /** creationTimestamp 最早者优先；缺失时间戳的排最后，同刻按 name 稳定排序。 */
+    private static final Comparator<Highlight> EARLIEST_FIRST = Comparator
+        .comparing((Highlight highlight) -> highlight.getMetadata().getCreationTimestamp(),
+            Comparator.nullsLast(Comparator.naturalOrder()))
+        .thenComparing(HighlightSplitCleaner::nameOf,
+            Comparator.nullsLast(Comparator.naturalOrder()));
+
+    /** 一次运行的结果，用于日志与单测断言。 */
+    public record CleanupResult(int groups, int created, int deleted) {
+
+        public static CleanupResult zero() {
+            return new CleanupResult(0, 0, 0);
+        }
+
+        CleanupResult plus(CleanupResult other) {
+            return new CleanupResult(groups + other.groups, created + other.created,
+                deleted + other.deleted);
+        }
+
+        boolean isNoop() {
+            return groups == 0 && created == 0 && deleted == 0;
+        }
+    }
+}

@@ -2,6 +2,8 @@ package run.halo.signature;
 
 import org.springframework.stereotype.Component;
 
+import lombok.extern.slf4j.Slf4j;
+import reactor.core.scheduler.Schedulers;
 import run.halo.app.extension.Scheme;
 import run.halo.app.extension.SchemeManager;
 import run.halo.app.extension.index.IndexSpecs;
@@ -23,14 +25,18 @@ import run.halo.app.plugin.PluginContext;
  *
  * @since 0.0.1
  */
+@Slf4j
 @Component
 public class PostSignaturePlugin extends BasePlugin {
 
     private final SchemeManager schemeManager;
+    private final HighlightSplitCleaner highlightSplitCleaner;
 
-    public PostSignaturePlugin(PluginContext pluginContext, SchemeManager schemeManager) {
+    public PostSignaturePlugin(PluginContext pluginContext, SchemeManager schemeManager,
+        HighlightSplitCleaner highlightSplitCleaner) {
         super(pluginContext);
         this.schemeManager = schemeManager;
+        this.highlightSplitCleaner = highlightSplitCleaner;
     }
 
     @Override
@@ -58,6 +64,11 @@ public class PostSignaturePlugin extends BasePlugin {
                 .indexFunc(submission -> submission.getSpec() == null
                     ? null : trimToNull(submission.getSpec().getContact())));
         });
+        // 旧版随机 name 造成的划线分裂数据：启动后异步清理一次，幂等，不阻塞插件启动。
+        highlightSplitCleaner.runOnce()
+            .subscribeOn(Schedulers.boundedElastic())
+            .subscribe(result -> log.info("划线去重任务完成：{}", result),
+                error -> log.warn("划线去重任务失败（不影响插件运行）", error));
     }
 
     private static String trimToNull(String value) {

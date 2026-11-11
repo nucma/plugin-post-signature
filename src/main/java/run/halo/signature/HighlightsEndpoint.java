@@ -2,6 +2,8 @@ package run.halo.signature;
 
 import static org.springdoc.core.fn.builders.apiresponse.Builder.responseBuilder;
 import static org.springdoc.webflux.core.fn.SpringdocRouteBuilder.route;
+import static run.halo.app.extension.index.query.Queries.and;
+import static run.halo.app.extension.index.query.Queries.equal;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -41,7 +43,6 @@ import run.halo.app.extension.GroupVersion;
 import run.halo.app.extension.ListOptions;
 import run.halo.app.extension.Metadata;
 import run.halo.app.extension.ReactiveExtensionClient;
-import run.halo.app.extension.index.query.QueryFactory;
 import run.halo.app.extension.router.selector.FieldSelector;
 import run.halo.app.plugin.ApiVersion;
 
@@ -89,8 +90,16 @@ public class HighlightsEndpoint implements CustomEndpoint {
     /** 闲置超过这个毫秒数的单 IP 限流器会被清理。 */
     private static final long LIMITER_IDLE_MS = Duration.ofMinutes(10).toMillis();
     /** find-or-create 撞创建冲突后的重试次数与间隔（冲突后重查复用已有记录）。 */
-    private static final int CREATE_CONFLICT_RETRIES = 2;
-    private static final Duration CREATE_CONFLICT_BACKOFF = Duration.ofMillis(100);
+    static final int CREATE_CONFLICT_RETRIES = 2;
+    static final Duration CREATE_CONFLICT_BACKOFF = Duration.ofMillis(100);
+
+    /**
+     * submit 的 addSigner 更新：乐观锁冲突重试次数与 50~100ms 退避。
+     * 与 cancel 共用 persistWithRetry 不同，这里对「记录被并发删除」还有一次重建补救。
+     */
+    private static final int SIGNER_UPDATE_RETRIES = 3;
+    private static final Duration SIGNER_UPDATE_BACKOFF = Duration.ofMillis(50);
+    private static final Duration SIGNER_UPDATE_BACKOFF_MAX = Duration.ofMillis(100);
 
     private static final RateLimiterConfig WRITE_IP_LIMITER_CONFIG = RateLimiterConfig.custom()
         .limitForPeriod(WRITE_LIMIT_PER_MINUTE)
@@ -160,13 +169,8 @@ public class HighlightsEndpoint implements CustomEndpoint {
     Mono<ServerResponse> submitHighlight(ServerRequest request) {
         return request.bodyToMono(SubmitRequest.class)
             .flatMap(this::validateSubmit)
-            .flatMap(req -> findOrCreate(req.postName, req.text)
-                .flatMap(highlight -> persistWithRetry(highlight.getMetadata().getName(),
-                        spec -> {
-                            addSigner(spec, req.sign);
-                            return spec;
-                        })
-                    .map(saved -> Map.of("name", saved.getMetadata().getName()))))
+            .flatMap(req -> addSignerWithRetry(req.postName, req.text, req.sign)
+                .map(saved -> Map.of("name", saved.getMetadata().getName())))
             .flatMap(body -> ServerResponse.ok()
                 .contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(body))
@@ -283,12 +287,12 @@ public class HighlightsEndpoint implements CustomEndpoint {
 
     private ListOptions byPostAndText(String postName, String text) {
         var options = new ListOptions();
-        var postQuery = QueryFactory.equal("spec.postName", postName);
+        var postQuery = equal("spec.postName", postName);
         if (text == null) {
             options.setFieldSelector(FieldSelector.of(postQuery));
         } else {
             options.setFieldSelector(
-                FieldSelector.of(QueryFactory.and(postQuery, QueryFactory.equal("spec.text", text))));
+                FieldSelector.of(and(postQuery, equal("spec.text", text))));
         }
         return options;
     }
@@ -340,7 +344,7 @@ public class HighlightsEndpoint implements CustomEndpoint {
         return client.create(highlight);
     }
 
-    private static boolean isCreateConflict(Throwable error) {
+    static boolean isCreateConflict(Throwable error) {
         return error instanceof DataIntegrityViolationException || isOptimisticLockFailure(error);
     }
 
@@ -348,7 +352,7 @@ public class HighlightsEndpoint implements CustomEndpoint {
      * 由 {@code postName + '\0' + text} 派生确定的记录名（{@code hl-} + SHA-256 前 40 位 hex），
      * 合法字符集、长度可控，且对不同文本碰撞概率可忽略。
      */
-    private static String deterministicName(String postName, String text) {
+    static String deterministicName(String postName, String text) {
         try {
             var digest = MessageDigest.getInstance("SHA-256");
             digest.update(postName.getBytes(StandardCharsets.UTF_8));
@@ -401,6 +405,50 @@ public class HighlightsEndpoint implements CustomEndpoint {
     }
 
     /**
+     * submit 专用：addSigner 的更新在乐观锁冲突时有界重试（3 次、50~100ms 退避），
+     * 记录被并发删除（fetch 为空）时按相同 {@code postName + text} 重建后重试一次。
+     *
+     * <p>并发的 cancel 可能把计数减到 0 并删掉记录，此时重试只会一直 fetch 空；
+     * 用 findOrCreate 重建能保证这次提交不丢（重建仍是确定性 name，不会分裂计数）。</p>
+     */
+    private Mono<Highlight> addSignerWithRetry(String postName, String text, String sign) {
+        return findOrCreate(postName, text)
+            .flatMap(highlight -> persistWithSignerRetry(highlight.getMetadata().getName(), sign)
+                .switchIfEmpty(Mono.defer(() -> rebuildAndAddSigner(postName, text, sign)))
+                .onErrorResume(HighlightsEndpoint::isOptimisticLockFailure, error ->
+                    client.fetch(Highlight.class, highlight.getMetadata().getName())
+                        .hasElement()
+                        .flatMap(exists -> exists
+                            ? Mono.error(unwrapOptimisticLock(error))
+                            : rebuildAndAddSigner(postName, text, sign))));
+    }
+
+    private Mono<Highlight> persistWithSignerRetry(String name, String sign) {
+        return Mono.defer(() -> client.fetch(Highlight.class, name)
+                .flatMap(latest -> {
+                    addSigner(latest.getSpec(), sign);
+                    return client.update(latest);
+                }))
+            .retryWhen(Retry.backoff(SIGNER_UPDATE_RETRIES, SIGNER_UPDATE_BACKOFF)
+                .maxBackoff(SIGNER_UPDATE_BACKOFF_MAX)
+                .jitter(0)
+                .filter(HighlightsEndpoint::isOptimisticLockFailure));
+    }
+
+    /** 记录被并发删除后的补救：重建（或复用并发对手刚建好的记录）后写入签名，只再试一次。 */
+    private Mono<Highlight> rebuildAndAddSigner(String postName, String text, String sign) {
+        return findOrCreate(postName, text)
+            .flatMap(rebuilt -> {
+                addSigner(rebuilt.getSpec(), sign);
+                return client.update(rebuilt);
+            })
+            .retryWhen(Retry.backoff(1, SIGNER_UPDATE_BACKOFF)
+                .maxBackoff(SIGNER_UPDATE_BACKOFF_MAX)
+                .jitter(0)
+                .filter(HighlightsEndpoint::isOptimisticLockFailure));
+    }
+
+    /**
      * 清空后的记录删除是条件的：删除前重取最新状态，仅当 signers 仍为空才删。
      * 直接拿更新后的快照删，会覆盖并发 {@code submit} 刚重新写入的签名。
      * 记录已被并发请求删掉时视为已移除；乐观锁冲突重取重试。
@@ -420,8 +468,27 @@ public class HighlightsEndpoint implements CustomEndpoint {
                 .filter(HighlightsEndpoint::isOptimisticLockFailure));
     }
 
-    private static boolean isOptimisticLockFailure(Throwable error) {
-        return error.getClass().getSimpleName().contains("OptimisticLockingFailure");
+    static boolean isOptimisticLockFailure(Throwable error) {
+        return optimisticLockCause(error) != null;
+    }
+
+    /**
+     * 找出乐观锁冲突的根因：retryWhen 耗尽后抛出的是 RetryExhaustedException，
+     * 直接看最外层类型会漏判。
+     */
+    private static Throwable optimisticLockCause(Throwable error) {
+        for (var cause = error; cause != null && cause != cause.getCause();
+            cause = cause.getCause()) {
+            if (cause.getClass().getSimpleName().contains("OptimisticLockingFailure")) {
+                return cause;
+            }
+        }
+        return null;
+    }
+
+    private static Throwable unwrapOptimisticLock(Throwable error) {
+        var cause = optimisticLockCause(error);
+        return cause == null ? error : cause;
     }
 
     /* ---------- 视图 ---------- */

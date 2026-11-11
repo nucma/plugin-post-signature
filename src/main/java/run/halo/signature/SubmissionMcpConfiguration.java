@@ -21,7 +21,8 @@ public class SubmissionMcpConfiguration {
     SubmissionMcpToolProvider submissionMcpToolProvider(
         run.halo.app.core.user.service.RoleService roleService,
         run.halo.app.extension.ReactiveExtensionClient client,
-        SubmissionAcceptService acceptService) {
-        return new SubmissionMcpToolProvider(roleService, client, acceptService);
+        SubmissionAcceptService acceptService,
+        SubmissionMailNotifier mailNotifier) {
+        return new SubmissionMcpToolProvider(roleService, client, acceptService, mailNotifier);
     }
 }

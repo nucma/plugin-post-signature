@@ -4,6 +4,34 @@
 
 ---
 
+## [0.0.7] - 2026-11-11
+
+*影响面：投稿后台命名、邮件链路修复、MCP 测试邮件语义、划线分裂去重任务、插件设置默认值修正。无接口契约变化；既有划线/署名/投稿数据不受影响。*
+
+### 变更（小）
+
+- **后台菜单「投稿管理」→「投稿」**：左侧菜单与子菜单名统一为「投稿」。
+- **插件显示名「文章署名」→「文章署名与投稿」**：改 `plugin.yaml` 的 `displayName`。实测走正常 upgrade 时 Halo 会刷新 Plugin CR——0.0.6 → 0.0.7 后 `spec.displayName` 由「文章署名」变为「文章署名与投稿」，无需卸载重装。
+
+### 修复（中）
+
+- **投稿邮件一封都发不出**（合入 cqxql 分支 d0217d7）：Halo 通知中心**按订阅关系投递**，原实现只 `emit` 不 `subscribe`，Reason 建出来没有收件人，被直接丢弃。现在每次投递前先 `notificationCenter.subscribe(subscriber, interestReason)` 再 emit（与 plugin-members 同一套做法，顺序不能反）；驳回与采纳通知同样补齐订阅（原先二者也只 emit）。
+- **收件人改用独立属性匹配**：订阅表达式改为 `props.receiptEmail == '<收件邮箱>'`，收稿邮箱固定取后台设置（缺省 `support@nucma.cn`），不被投稿人填写的联系方式带偏；驳回/采纳通知的 `receiptEmail` 取投稿人邮箱，缺失时回落收稿邮箱。`receiptEmail` 仅作为**内部属性**传入（订阅表达式需要），不再声明为 ReasonType 模板变量——声明后 Halo 会把它当成模板必须提供的变量做校验，而模板里并没有它的占位符。
+- **通知不再阻塞请求**：通知链路改成纯响应式 + 10 秒超时（`NOTIFY_TIMEOUT`），提交与驳回接口 fire-and-forget，SMTP 抖动不再拖慢访客；失败只记日志，不影响入库。
+- **采纳通知补 editUrl**：采纳邮件带上文章编辑器直达链接（`/console/posts/editor?name=<postName>`）。
+- **插件启动必现 FAILED（ConfigMap 乐观锁）**：`extensions/settings.yaml` 既声明 `Setting` 又声明同名 `ConfigMap` 作默认值，Halo 启动插件时扩展加载器与 `PluginReconciler` 会同时初始化该 ConfigMap，后写者抛 `OptimisticLockingFailureException: Failed to update versioned entity ... (version '0')`，插件被置 `FAILED`，且切换一次开关仍复现（实测 2/2 必现）。同时该声明也是每次启动刷 `Failed to parse plugin [PluginPostSignature] config json` 的来源——那行错误出自扩展加载器按 JSON 解析 YAML 文本，不是 `SettingFetcher`。现移除该 ConfigMap 声明，默认值由 Setting `formSchema.value` + 代码兜底（`defaultIfEmpty` / `onErrorReturn`）提供。实测：连续 3 次重启全部 `STARTED`、零乐观锁、零解析报错；把 ConfigMap 写成可辨识值后 `/submit` 正确渲染该值，证明设置读取链路未受影响。
+- **`send_test_mail` 把「派发成功」当「发送成功」**：原实现只要订阅 + emit 走完就回 `{dispatched:true}`，SMTP 连不上时后台才失败且只记日志，调用方看到 dispatched 会误以为邮件通了。现返回 `{dispatched, recipient, deliveryConfirmed:false, reasonType}`，文案明确「dispatched is not delivered」并指向日志里的 `MailConnectException`。
+
+### 修复（小）
+
+- **划线分裂历史数据去重**：新增 `HighlightSplitCleaner`，插件启动时按 `postName + text` 派生的确定性 name 把历史遗留的多条记录合并为一条（signers 取并集），二次执行零写。单测 3 例（旧随机名合并 / 已有 canonical 合并 / secondRunIsNoop）全绿；真机造 3 条同 `postName + text` 记录后首跑 `groups=1, created=1, deleted=3`、再跑 `groups=0, created=0, deleted=0`。
+
+### 说明
+
+- 与 theme-nucma 0.1.1、plugin-members 0.0.17 同批发版。
+
+---
+
 ## [0.0.6] - 2026-11-09
 
 *影响面：投稿类型扩展与文章关联、采纳审核机制（自动建稿）、MCP 服务接入、审查整改。既有划线/署名契约不变；投稿接口新增 type/url 字段（向后兼容，缺省按 article 处理）。*
