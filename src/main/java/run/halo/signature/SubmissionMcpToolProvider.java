@@ -36,6 +36,7 @@ import run.halo.mcpserver.api.McpToolResult;
  *   <li>{@code get_submission} 读一篇投稿全文。</li>
  *   <li>{@code reject_submission} 驳回（带理由，会发邮件给投稿人）。</li>
  *   <li>{@code accept_submission} 采纳（生成文章草稿并回填关联）。</li>
+ *   <li>{@code send_test_mail} 向后台设置的收稿邮箱发测试邮件，验证邮件配置。</li>
  * </ul>
  *
  * @since 0.0.6
@@ -64,7 +65,7 @@ public class SubmissionMcpToolProvider implements McpToolProvider {
     @Override
     public Flux<McpToolDefinition> tools() {
         return Flux.just(listSubmissionsTool(), getSubmissionTool(),
-            rejectSubmissionTool(), acceptSubmissionTool());
+            rejectSubmissionTool(), acceptSubmissionTool(), sendTestMailTool());
     }
 
     // ---------- 权限 ----------
@@ -185,6 +186,25 @@ public class SubmissionMcpToolProvider implements McpToolProvider {
             .build();
     }
 
+    private McpToolDefinition sendTestMailTool() {
+        return McpToolDefinition.builder()
+            .name("send_test_mail")
+            .title("Send a test email")
+            .description("Dispatch a test submission notification to the receive email configured "
+                + "in the plugin settings and report the resolved recipient. Dispatch only means "
+                + "the notification chain accepted it, not that SMTP delivered it. "
+                + "No submission is created.")
+            .displayTitle("发送测试邮件")
+            .displayDescription("向后台设置的收稿邮箱发送一封测试通知，返回实际收件人；"
+                + "派发成功不等于送达，收不到请查 SMTP 配置与插件日志。需投稿管理权限。")
+            .category("投稿审核")
+            .inputSchema(objectSchema(Map.of(), List.of()))
+            .annotations(McpToolAnnotations.defaults("Send a test email"))
+            .permission(invocation -> canManage())
+            .handler(invocation -> execute(invocation, canManage(), args -> doSendTestMail()))
+            .build();
+    }
+
     // ---------- 实现 ----------
 
     private Mono<McpToolResult> doList(Map<String, Object> args) {
@@ -253,7 +273,7 @@ public class SubmissionMcpToolProvider implements McpToolProvider {
         return content;
     }
 
-    private Mono<McpToolResult> doReject(Map<String, Object> args) {
+    Mono<McpToolResult> doReject(Map<String, Object> args) {
         var name = requireString(args, "name");
         var reason = stringArg(args, "reason");
         if (reason != null && reason.length() > 500) {
@@ -270,6 +290,8 @@ public class SubmissionMcpToolProvider implements McpToolProvider {
                 }
                 spec.setStatus("REJECTED");
                 return client.update(submission)
+                    // 与后台按钮同一套行为：驳回必须给投稿人发信，否则同一业务动作
+                    // 在 MCP 与后台两条链路上表现不一致。通知器内部吞异常，不会把工具调用搞挂。
                     .flatMap(updated -> mailNotifier
                         .notifyRejectedAsync(updated, reason)
                         .thenReturn(updated));
@@ -280,11 +302,12 @@ public class SubmissionMcpToolProvider implements McpToolProvider {
                 "Submission rejected"));
     }
 
-    private Mono<McpToolResult> doAccept(Map<String, Object> args) {
+    Mono<McpToolResult> doAccept(Map<String, Object> args) {
         var name = requireString(args, "name");
         return currentUsername()
             .defaultIfEmpty("admin")
             .flatMap(operator -> acceptService.accept(name, operator))
+            // acceptService 只回结果对象，联系方式等最新值要重取后再发采纳通知。
             .flatMap(result -> client.fetch(Submission.class, name)
                 .flatMap(latest -> mailNotifier.notifyAcceptedAsync(latest, result.postName()))
                 .thenReturn(result))
@@ -295,6 +318,28 @@ public class SubmissionMcpToolProvider implements McpToolProvider {
                 "Submission accepted, draft post created: " + result.postName()))
             .onErrorResume(IllegalArgumentException.class, e ->
                 Mono.just(McpToolResult.error("INVALID_ARGUMENT", e.getMessage())));
+    }
+
+    private Mono<McpToolResult> doSendTestMail() {
+        // 派发 ≠ 送达：通知中心是先订阅再 emit，调用方拿到 true 只代表"已交给通知链"，
+        // SMTP 连不上时投递会在后台失败并只记日志。所以把收件人一并返回，
+        // 并明确写清这个区别，避免管理员看到 dispatched 就以为邮件通了。
+        return mailNotifier.receiveEmail()
+            .flatMap(recipient -> mailNotifier.sendTestMail()
+                .map(sent -> Boolean.TRUE.equals(sent)
+                    ? McpToolResult.success(
+                        Map.<String, Object>of(
+                            "dispatched", true,
+                            "recipient", recipient,
+                            "deliveryConfirmed", false,
+                            "reasonType", SubmissionMailNotifier.SUBMISSION_REASON),
+                        "Test mail dispatched to " + recipient
+                            + ". Dispatched is not delivered: if it does not arrive within ~30s, "
+                            + "check the SMTP settings and search the plugin log for "
+                            + "MailConnectException.")
+                    : McpToolResult.error("MAIL_DELIVERY_FAILED",
+                        "Test mail could not be dispatched to " + recipient
+                            + ". Check the mail notifier configuration and plugin logs.")));
     }
 
     // ---------- 参数与 schema 工具 ----------

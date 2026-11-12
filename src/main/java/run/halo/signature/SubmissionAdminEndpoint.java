@@ -24,12 +24,13 @@ import run.halo.app.plugin.ApiVersion;
  * <ul>
  *   <li>{@code POST /submissions/{name}/reject} 驳回一篇投稿并邮件通知投稿人。</li>
  *   <li>{@code POST /submissions/{name}/accept} 采纳投稿：生成文章草稿并回填关联。</li>
+ *   <li>{@code POST /submissions/{name}/done} 标记已处理并邮件通知投稿人。</li>
+ *   <li>{@code POST /submissions/{name}/pending} 恢复为待处理，不发通知。</li>
  * </ul>
  *
- * <p>列表与详情走 CRD 标准 CRUD（{@code GET /submissions}），状态更新走
- * {@code PUT /submissions/{name}}——都由 Halo 按扩展自动暴露，这里只补
- * 「驳回 / 采纳」这类带副作用的动作。拒绝匿名：CRD 域不在 anonymous 聚合内，
- * 只有绑定了投稿管理角色的用户可调。</p>
+ * <p>列表与详情走 CRD 标准 CRUD（{@code GET /submissions}）；状态变更一律走上面四个
+ * 动作端点——直接 PUT 扩展资源不会触发任何服务端副作用（邮件发不出去）。
+ * 拒绝匿名：CRD 域不在 anonymous 聚合内，只有绑定了投稿管理角色的用户可调。</p>
  *
  * <p>不放在 {@link SubmissionPublicEndpoint}（api.plugin.halo.run 公开端点）——
  * 公开端点是匿名可达的，管理动作混进去只能靠 RBAC 挡，多一分暴露面就多一分风险。</p>

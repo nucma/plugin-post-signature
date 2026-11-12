@@ -1,10 +1,12 @@
 package run.halo.signature;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
@@ -17,6 +19,7 @@ import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 import run.halo.app.core.extension.notification.Reason;
 import run.halo.app.core.extension.notification.Subscription;
+import run.halo.app.extension.Metadata;
 import run.halo.app.infra.ExternalLinkProcessor;
 import run.halo.app.notification.NotificationCenter;
 import run.halo.app.notification.NotificationReasonEmitter;
@@ -72,6 +75,9 @@ public class SubmissionMailNotifier {
     /** 通知中心卡住时不能让线程无限 pending，超时即放弃本次通知。 */
     static final Duration NOTIFY_TIMEOUT = Duration.ofSeconds(10);
 
+    /** 测试邮件标题，方便收件人一眼认出这是配置验证而非真实投稿。 */
+    static final String TEST_MAIL_TITLE = "测试邮件";
+
     /** 联系方式是否为邮箱：只对邮箱发回执，微信 / QQ / 手机发不了。 */
     private static final Pattern EMAIL_PATTERN =
         Pattern.compile("^[^@\\s,;]+@[^@\\s,;]+\\.[^@\\s,;]{2,}$");
@@ -90,6 +96,10 @@ public class SubmissionMailNotifier {
         private String adminEmail;
         /** 是否给投稿人发回执 / 结果通知。 */
         private boolean notifySubmitter = true;
+        /** 投稿页是否展示「邮箱投稿」卡片。 */
+        private boolean submitByEmail = true;
+        /** 投稿页是否展示在线表单，同时决定公开提交接口是否放行。 */
+        private boolean submitByWeb = true;
     }
 
     private Mono<SubmissionConfig> config() {
@@ -101,11 +111,22 @@ public class SubmissionMailNotifier {
             .onErrorReturn(defaults());
     }
 
+    /**
+     * 后台「投稿」设置（读不到时返回全开的默认值），供公开端点判断投稿方式开关。
+     */
+    public Mono<SubmissionConfig> submissionConfig() {
+        return config();
+    }
+
     private static SubmissionConfig defaults() {
         var cfg = new SubmissionConfig();
         cfg.setReceiveEmail(DEFAULT_RECEIVE_EMAIL);
         cfg.setAdminEmail(DEFAULT_ADMIN_EMAIL);
         cfg.setNotifySubmitter(true);
+        // 布尔项在兜底路径里也显式设上：设置读不到时它决定投稿页与接口的默认行为，
+        // 不能只靠字段初始化（Jackson 反序列化与 defaultIfEmpty 走的是两条路径）。
+        cfg.setSubmitByEmail(true);
+        cfg.setSubmitByWeb(true);
         return cfg;
     }
 
@@ -199,6 +220,49 @@ public class SubmissionMailNotifier {
             });
     }
 
+    /**
+     * 向后台设置的收稿邮箱与管理员抄送发一封测试通知（reasonType 沿用
+     * {@code submission-new}），用于验证投稿邮件配置是否可用。
+     *
+     * <p>返回值语义是「已交给通知链」（订阅 + emit 走完），<strong>不是「已送达」</strong>——
+     * 真正的投递由站点邮件通知器异步完成，SMTP 连不上时这里依然返回 true，需查日志确认。</p>
+     *
+     * @return true=已派发（订阅 + emit 完成），false=派发失败（已记日志）
+     */
+    public Mono<Boolean> sendTestMail() {
+        return Mono.defer(() -> publishNew(testSubmission()))
+            .subscribeOn(Schedulers.boundedElastic())
+            .timeout(NOTIFY_TIMEOUT)
+            .thenReturn(true)
+            .onErrorResume(error -> {
+                log.warn("测试邮件派发失败: {}", error.toString());
+                return Mono.just(false);
+            });
+    }
+
+    /** 构造一封只用于配置验证的合成投稿，不落库。 */
+    private static Submission testSubmission() {
+        var submission = new Submission();
+        submission.setApiVersion("signature.plugin.halo.run/v1alpha1");
+        submission.setKind("Submission");
+        var metadata = new Metadata();
+        metadata.setName("test-mail-" + UUID.randomUUID());
+        metadata.setCreationTimestamp(Instant.now());
+        submission.setMetadata(metadata);
+
+        var spec = new Submission.SubmissionSpec();
+        spec.setTitle(TEST_MAIL_TITLE);
+        spec.setContent("这是一封来自「文章署名与投稿」插件的测试邮件，"
+            + "用于验证投稿通知的邮件配置是否可用。收到即表示配置正常，无需回复。");
+        spec.setAuthor("系统测试");
+        spec.setContact("");
+        spec.setType("article");
+        spec.setSource("website");
+        spec.setStatus("PENDING");
+        submission.setSpec(spec);
+        return submission;
+    }
+
     private Mono<Void> publishNew(Submission submission) {
         var spec = submission.getSpec();
         var subject = subjectOf(submission, spec == null ? "新投稿" : nullToEmpty(spec.getTitle()));
@@ -253,6 +317,9 @@ public class SubmissionMailNotifier {
         var attributes = new HashMap<String, Object>();
         attributes.put("title", spec == null ? "" : nullToEmpty(spec.getTitle()));
         attributes.put("postName", nullToEmpty(postName));
+        // 编辑部直达链接：采纳后投稿人（或代投的编辑）可以直接点开草稿继续加工。
+        attributes.put("editUrl", externalLinkProcessor.processLink(
+            "/console/posts/editor?name=" + nullToEmpty(postName)));
         return submitterEmails(submission).flatMap(emails ->
             emitTo(emails, SUBMISSION_ACCEPTED_REASON, subject, attributes));
     }

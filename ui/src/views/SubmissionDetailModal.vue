@@ -139,7 +139,7 @@ async function doReject() {
         </div>
         <div v-if="submission.spec.postName" class="submission-detail__meta-item">
           <span class="label">关联文章</span>
-          <a :href="`/console/posts?name=${submission.spec.postName}`" target="_self">{{ submission.spec.postName }}</a>
+          <a :href="`/console/posts/editor?name=${submission.spec.postName}`" target="_self">{{ submission.spec.postName }}</a>
         </div>
       </div>
       <div class="submission-detail__content">{{ submission.spec.content }}</div>

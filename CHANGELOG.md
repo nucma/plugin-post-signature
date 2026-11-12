@@ -4,22 +4,62 @@
 
 ---
 
-## [0.0.7] - 2026-11-11
+## [0.0.8] - 2026-11-12
 
-*影响面：投稿相关邮件通知全链路修复与补全。数据表结构不变，投稿/划线/署名接口契约不变；新增 2 个 ReasonType 与 2 封模板、2 个后台动作端点、1 个设置项。*
-
-### 修复（严重）
-
-- **投稿通知全哑（根因）**：0.0.6 重写通知器时丢掉了「先 `notificationCenter.subscribe(...)` 再 `emit(...)`」这一步，只 emit 不订阅 ⇒ Reason 建出来没有任何收件人，被通知中心无视并回收。新投稿、驳回、采纳三条链路因此全部不发信。现恢复「逐个收件人先订阅再 emit」。
-- **后台「投稿」设置从未生效（根因）**：插件 ConfigMap 的 `submission` 值写成了 YAML 块，而 Halo 2.27 的 `DefaultReactiveSettingFetcher` 走 Jackson 解析、只认 **JSON**，解析失败被 `onErrorReturn` 静默吞掉 ⇒ 收稿邮箱/通知开关读到的永远是默认值。现改为 JSON，并对读取失败补 `WARN` 日志（不再无声回落）。
-- **多收件人写到同一条 Reason 里会丢信**：订阅表达式按 `props.receiptEmail` 匹配，一条 Reason 只能带一个收件邮箱。现改为「一人一条 Reason」，逐个订阅。
+*影响面：合入 cqxql 分支的投稿通知链路改造（管理员抄送 / 多收件人 / 投稿回执 / 收纳通知 / 后台动作端点），并新增「投稿方式」开关。既有划线、署名、投稿数据不受影响；接口只增不改。*
 
 ### 新增（中）
 
-- **管理员抄送**：新投稿通知由「只发收稿邮箱」改为「收稿邮箱 + 管理员抄送邮箱」，新增设置项 `adminEmail`（默认 `admin@nucma.cn`，支持逗号分隔多个）；两个字段任一为空都回退默认值，保证一定有人收到。
-- **投稿回执**：投稿人填的是邮箱时，提交成功后立即回信「投稿已收到」（新增 `submission-received` ReasonType + 模板），受「通知投稿人」开关控制；联系方式填微信/QQ/手机则自动跳过。
-- **收纳通知**：新增 `POST /submissions/{name}/done`（标记已处理并邮件通知投稿人，新增 `submission-done` ReasonType + 模板）与 `POST /submissions/{name}/pending`（恢复待处理，不发信）。后台「标记已处理/恢复为待处理」由直接 PUT 扩展资源改为调用这两个端点——PUT 改字段不触发任何服务端副作用，这也是「收纳不发信」的直接原因。
-- **MCP 同源**：`reject_submission` / `accept_submission` 工具补上邮件通知，与后台按钮行为一致。
+- **管理员抄送**：新投稿通知由「只发收稿邮箱」改为「收稿邮箱 + 管理员抄送邮箱」，新增设置项 `adminEmail`（默认 `admin@nucma.cn`）。`receiveEmail` 与 `adminEmail` 均支持英文逗号分隔多个地址，逐个去重后分别投递；任一字段为空各自回退默认值，保证一定有人收到。
+- **投稿回执**：投稿人联系方式是邮箱时，提交成功后立即回信「投稿已收到」（新增 `submission-received` ReasonType + 模板），受「通知投稿人」开关控制；联系方式是微信 / QQ / 手机等非邮箱形态时自动跳过。
+- **收纳通知**：新增 `POST /submissions/{name}/done`（标记已处理并通知投稿人，新增 `submission-done` ReasonType + 模板）与 `POST /submissions/{name}/pending`（恢复待处理，不发信）。后台「标记已处理 / 恢复为待处理」由直接 PUT 扩展资源改为调用这两个端点——PUT 改字段不触发服务端副作用，这正是原「收纳不发信」的直接原因。
+- **后台动作端点**：新增 `SubmissionAdminEndpoint`，集中承载 `/submissions/{name}/reject|accept|done|pending` 四个动作，均带 RBAC 校验。
+- **投稿方式开关**：新增 `submitByEmail` / `submitByWeb` 两个设置项（默认均开启）。关闭「网站投稿」后投稿页隐藏在线表单，且 `POST /submissions` 在参数校验前直接返回 403；关闭「邮件投稿」只影响投稿页展示，已发到收稿邮箱的稿件不受影响。
+- **投稿方式查询接口**：新增公开 `GET /plugins/PluginPostSignature/submit-channels`，返回 `{"email":true,"web":true}`，供主题投稿页按开关显隐两张卡片；设置读取失败时按两者都开启返回，避免投稿页因配置异常变空白。
+
+### 修复（严重）
+
+- **多收件人写到同一条 Reason 里会丢信**：订阅表达式按 `props.receiptEmail` 匹配，一条 Reason 只能带一个收件邮箱。现改为「一人一条 Reason」，逐个 `subscribe` 后再 `emit`。
+- **通知链路阻塞提交请求**：公开提交端点对 `notifyAsync` 只发起不等待（`subscribe` 后立即返回），SMTP 抖动不再拖慢访客；失败已在通知器内部吞掉记日志，投稿照常入库。
+
+### 修复（小）
+
+- **MCP 与后台同源**：`reject_submission` / `accept_submission` 补上邮件通知（状态落库后 `flatMap` 到通知器），管理员用 MCP 驳回 / 采纳时投稿人同样收到信，不再出现「点按钮发信、走 MCP 不发信」的差异。单测 3 例覆盖（驳回发信 / 非法状态不发信 / 采纳发信）。
+- **保留 0.0.7 的 `editUrl`**：采纳通知继续携带文章编辑器直达链接与「去编辑草稿」按钮。
+- **保留 0.0.7 的 `send_test_mail`**：MCP 测试邮件工具与 `mailNotifier` 注入不受本次合并影响。
+
+### 说明
+
+- 合并 `origin/cqxql` 时**剔除**了它夹带的两个回退：① `extensions/settings.yaml` 末尾重新声明的同名 ConfigMap（0.0.7 已定位的插件启动 `FAILED` 根因，`OptimisticLockingFailureException (version '0')`）；② `plugin.yaml` 的 `displayName` / `description` 降级。两者均保持 main 现状。
+- `SubmissionMcpToolProvider` 保持 main 版骨架（保住 0.0.7 的 `send_test_mail`），但补入了 cqxql 的驳回 / 采纳发信（见上）。测试期新增 `testImplementation 'run.halo.mcpserver:api:1.3.0'`，仅为实例化 Provider 做断言，不改变生产依赖口径（生产仍是 compileOnly）。
+
+---
+
+## [0.0.7] - 2026-11-11
+
+*影响面：投稿后台命名、邮件链路修复、MCP 测试邮件语义、划线分裂去重任务、插件设置默认值修正。无接口契约变化；既有划线/署名/投稿数据不受影响。*
+
+### 变更（小）
+
+- **后台菜单「投稿管理」→「投稿」**：左侧菜单与子菜单名统一为「投稿」。
+- **插件显示名「文章署名」→「文章署名与投稿」**：改 `plugin.yaml` 的 `displayName`。实测走正常 upgrade 时 Halo 会刷新 Plugin CR——0.0.6 → 0.0.7 后 `spec.displayName` 由「文章署名」变为「文章署名与投稿」，无需卸载重装。
+
+### 修复（中）
+
+- **投稿邮件一封都发不出**（合入 cqxql 分支 d0217d7）：Halo 通知中心**按订阅关系投递**，原实现只 `emit` 不 `subscribe`，Reason 建出来没有收件人，被直接丢弃。现在每次投递前先 `notificationCenter.subscribe(subscriber, interestReason)` 再 emit（与 plugin-members 同一套做法，顺序不能反）；驳回与采纳通知同样补齐订阅（原先二者也只 emit）。
+- **收件人改用独立属性匹配**：订阅表达式改为 `props.receiptEmail == '<收件邮箱>'`，收稿邮箱固定取后台设置（缺省 `support@nucma.cn`），不被投稿人填写的联系方式带偏；驳回/采纳通知的 `receiptEmail` 取投稿人邮箱，缺失时回落收稿邮箱。`receiptEmail` 仅作为**内部属性**传入（订阅表达式需要），不再声明为 ReasonType 模板变量——声明后 Halo 会把它当成模板必须提供的变量做校验，而模板里并没有它的占位符。
+- **通知不再阻塞请求**：通知链路改成纯响应式 + 10 秒超时（`NOTIFY_TIMEOUT`），提交与驳回接口 fire-and-forget，SMTP 抖动不再拖慢访客；失败只记日志，不影响入库。
+- **采纳通知补 editUrl**：采纳邮件带上文章编辑器直达链接（`/console/posts/editor?name=<postName>`）。
+- **插件启动必现 FAILED（ConfigMap 乐观锁）**：`extensions/settings.yaml` 既声明 `Setting` 又声明同名 `ConfigMap` 作默认值，Halo 启动插件时扩展加载器与 `PluginReconciler` 会同时初始化该 ConfigMap，后写者抛 `OptimisticLockingFailureException: Failed to update versioned entity ... (version '0')`，插件被置 `FAILED`，且切换一次开关仍复现（实测 2/2 必现）。同时该声明也是每次启动刷 `Failed to parse plugin [PluginPostSignature] config json` 的来源——那行错误出自扩展加载器按 JSON 解析 YAML 文本，不是 `SettingFetcher`。现移除该 ConfigMap 声明，默认值由 Setting `formSchema.value` + 代码兜底（`defaultIfEmpty` / `onErrorReturn`）提供。实测：连续 3 次重启全部 `STARTED`、零乐观锁、零解析报错；把 ConfigMap 写成可辨识值后 `/submit` 正确渲染该值，证明设置读取链路未受影响。
+- **`send_test_mail` 把「派发成功」当「发送成功」**：原实现只要订阅 + emit 走完就回 `{dispatched:true}`，SMTP 连不上时后台才失败且只记日志，调用方看到 dispatched 会误以为邮件通了。现返回 `{dispatched, recipient, deliveryConfirmed:false, reasonType}`，文案明确「dispatched is not delivered」并指向日志里的 `MailConnectException`。
+
+### 修复（小）
+
+- **划线分裂历史数据去重**：新增 `HighlightSplitCleaner`，插件启动时按 `postName + text` 派生的确定性 name 把历史遗留的多条记录合并为一条（signers 取并集），二次执行零写。单测 3 例（旧随机名合并 / 已有 canonical 合并 / secondRunIsNoop）全绿；真机造 3 条同 `postName + text` 记录后首跑 `groups=1, created=1, deleted=3`、再跑 `groups=0, created=0, deleted=0`。
+
+### 说明
+
+- 与 theme-nucma 0.1.1、plugin-members 0.0.17 同批发版。
 
 ---
 

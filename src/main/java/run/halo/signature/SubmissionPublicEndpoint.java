@@ -34,6 +34,7 @@ import run.halo.app.plugin.ApiVersion;
  * 投稿公开 API：无需登录。
  *
  * <ul>
+ *   <li>{@code GET /plugins/PluginPostSignature/submit-channels} 查询投稿方式开关。</li>
  *   <li>{@code POST /plugins/PluginPostSignature/submissions} 提交一篇投稿。</li>
  * </ul>
  *
@@ -86,11 +87,30 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
     public RouterFunction<ServerResponse> endpoint() {
         final var tag = "api.plugin.halo.run/v1alpha1/SubmissionPublic";
         return route()
+            .GET("/plugins/PluginPostSignature/submit-channels", this::getSubmitChannels,
+                builder -> builder.operationId("GetSubmitChannels")
+                    .description("Which submission channels are enabled (public, no auth)")
+                    .tag(tag))
             .POST("/plugins/PluginPostSignature/submissions", this::createSubmission,
                 builder -> builder.operationId("CreateSubmission")
                     .description("Submit an article (public, no auth)")
                     .tag(tag))
             .build();
+    }
+
+    /**
+     * 投稿方式开关：{@code {"email":true,"web":true}}。
+     *
+     * <p>投稿页据此显隐「邮箱投稿」卡片与在线表单。设置读不到时按两者都开启返回——
+     * 宁可多显示一张卡，也不能让投稿页因为配置异常变成空白页。</p>
+     */
+    private Mono<ServerResponse> getSubmitChannels(ServerRequest request) {
+        return mailNotifier.submissionConfig()
+            .map(cfg -> new SubmitChannels(cfg.isSubmitByEmail(), cfg.isSubmitByWeb()))
+            .defaultIfEmpty(new SubmitChannels(true, true))
+            .flatMap(channels -> ServerResponse.ok()
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(channels));
     }
 
     @Override
@@ -102,15 +122,23 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
         var clientIp = clientIp(request);
         var limiter = limiterFor(clientIp);
         return request.bodyToMono(SubmissionRequest.class)
+            .flatMap(this::ensureWebSubmissionOpen)
             .flatMap(this::validate)
             .flatMap(body -> ensureNotDuplicate(body).thenReturn(body))
             .flatMap(body -> client.create(toEntity(body, clientIp)))
-            .flatMap(created -> mailNotifier.notifyAsync(created)
-                .thenReturn(created))
+            /* 邮件通知不能挡住访客提交：subscribe+emit 走 boundedElastic，这里只发起不等结果。
+               失败已在 notifier 内部吞掉记日志，投稿照常入库。 */
+            .flatMap(created -> {
+                mailNotifier.notifyAsync(created).subscribe();
+                return Mono.just(created);
+            })
             .map(SubmissionPublicEndpoint::toView)
             .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(view))
             .transformDeferred(RateLimiterOperator.of(limiter))
+            .onErrorResume(WebSubmissionClosedException.class, e -> ServerResponse.status(403)
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorResponse(e.getMessage())))
             .onErrorResume(RequestNotPermitted.class, e -> ServerResponse.status(429)
                 .contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(new ErrorResponse("投稿过于频繁，请稍后再试")))
@@ -175,6 +203,20 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
 
     private static final java.util.regex.Pattern EMAIL_PATTERN =
         java.util.regex.Pattern.compile("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$");
+
+    // 驳回已迁至 SubmissionAdminEndpoint（带 RBAC 校验），公开端点只保留提交动作。
+
+    /**
+     * 网站投稿关闭时直接拦住：在参数校验之前判断，避免访客填完一整页才被告知入口已关。
+     */
+    private Mono<SubmissionRequest> ensureWebSubmissionOpen(SubmissionRequest body) {
+        return mailNotifier.submissionConfig()
+            .map(SubmissionMailNotifier.SubmissionConfig::isSubmitByWeb)
+            .defaultIfEmpty(true)
+            .flatMap(open -> Boolean.TRUE.equals(open)
+                ? Mono.just(body)
+                : Mono.error(new WebSubmissionClosedException()));
+    }
 
     private Mono<SubmissionRequest> validate(SubmissionRequest body) {
         var title = StringUtils.trimToNull(body.title());
@@ -269,4 +311,14 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
 
     /** 错误响应。 */
     public record ErrorResponse(String message) {}
+
+    /** 投稿方式开关：{@code email}=邮件投稿卡片，{@code web}=在线表单。 */
+    public record SubmitChannels(boolean email, boolean web) {}
+
+    /** 网站投稿已关闭时的哨兵异常，由 {@link #createSubmission} 映射为 403。 */
+    static class WebSubmissionClosedException extends RuntimeException {
+        WebSubmissionClosedException() {
+            super("网站投稿已关闭，请改用邮件投稿");
+        }
+    }
 }

@@ -87,6 +87,10 @@ spec:
     - name: postName
       type: string
       description: "生成的文章名"
+    - name: editUrl
+      type: string
+      optional: false
+      description: "文章编辑器链接"
     - name: receiptEmail
       type: string
       description: "收件邮箱（订阅表达式按它匹配，模板可不用）"
