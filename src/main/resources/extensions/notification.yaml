@@ -31,6 +31,26 @@ spec:
     - name: manageUrl
       type: string
       description: "后台管理链接"
+    - name: reviewUrl
+      type: string
+      optional: true
+      description: "免登录审核确认页（后台开启「邮件免登录审核」时才有；点开不会直接生效）"
+    - name: acceptUrl
+      type: string
+      optional: true
+      description: "免登录审核确认页，预先选中「采纳」"
+    - name: rejectUrl
+      type: string
+      optional: true
+      description: "免登录审核确认页，预先选中「驳回」"
+    - name: reviewTtlHours
+      type: string
+      optional: true
+      description: "审核链接有效期（小时），用于在邮件里提示链接什么时候过期"
+    - name: reviewTtlText
+      type: string
+      optional: true
+      description: "纯文本邮件里的有效期提示整句。由后端拼好，模板内不再做字符串拼接——Thymeleaf 的行内表达式里嵌套多段拼接会整行不渲染"
     - name: receiptEmail
       type: string
       description: "收件邮箱（订阅表达式按它匹配，模板可不用）"

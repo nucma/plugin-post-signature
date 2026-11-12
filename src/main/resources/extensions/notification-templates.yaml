@@ -18,6 +18,10 @@ spec:
       正文：
       [(${content})]
       后台查看：[(${manageUrl})]
+      [(${reviewUrl != null and reviewUrl != '' ? '免登录快捷审核（点开后先显示摘要让你确认，不会直接生效）：' : ''})]
+      [(${acceptUrl != null and acceptUrl != '' ? '采纳：' + acceptUrl : ''})]
+      [(${rejectUrl != null and rejectUrl != '' ? '驳回：' + rejectUrl : ''})]
+      [(${reviewTtlText != null ? reviewTtlText : ''})]
     htmlBody: |
       <div style="max-width:640px;margin:0 auto;color:#172033;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Microsoft YaHei',sans-serif;line-height:1.7;">
         <div style="border:1px solid #e5e7eb;border-radius:8px;overflow:hidden;background:#fff;">
@@ -35,6 +39,12 @@ spec:
               <tr><td style="padding:8px 0;color:#64748b;vertical-align:top;">正文</td><td style="padding:8px 0;white-space:pre-wrap;" th:text="${content}"></td></tr>
             </table>
             <p style="margin:20px 0 0;"><a th:href="${manageUrl}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:9px 16px;border-radius:6px;background:#dd3333;color:#fff;text-decoration:none;font-weight:600;">前往后台查看</a></p>
+            <div th:if="${reviewUrl != null and reviewUrl != ''}" style="margin:18px 0 0;padding:14px 16px;border:1px solid #e5e7eb;border-radius:8px;background:#fafafa;">
+              <p style="margin:0 0 6px;font-size:13px;color:#64748b;">免登录快捷审核</p>
+              <p style="margin:0 0 12px;font-size:13.5px;color:#334155;line-height:1.65;">点开后先显示稿件摘要让你确认，<strong>不会直接生效</strong>；链接<span th:if="${reviewTtlHours != null and reviewTtlHours != ''}" th:text="' ' + ${reviewTtlHours} + ' 小时内'"> 7 天内</span>有效，且只能用一次。</p>
+              <a th:href="${acceptUrl}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:9px 16px;border-radius:6px;background:#3f7d4a;color:#fff;text-decoration:none;font-weight:600;">采纳这篇投稿</a>
+              <a th:href="${rejectUrl}" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin-left:8px;padding:9px 16px;border-radius:6px;border:1px solid #d13e43;color:#d13e43;text-decoration:none;font-weight:600;">驳回</a>
+            </div>
           </div>
         </div>
       </div>
