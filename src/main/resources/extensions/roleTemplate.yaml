@@ -34,6 +34,18 @@ rules:
     resources: [ "plugins/submit-channels" ]
     resourceNames: [ "PluginPostSignature" ]
     verbs: [ "get" ]
+  # 邮件免登录审核（游客可达，凭 URL 里的令牌鉴权）：
+  # GET  /plugins/PluginPostSignature/review -> resource=plugins/review, verb=get（只渲染确认页）
+  # POST /plugins/PluginPostSignature/review -> resource=plugins/review, verb=create（才真正执行）
+  #
+  # 为什么连 GET 也要显式写：api.plugin.halo.run 下有核心的通配 get/list，本来匿名可读，
+  # 但通配哪天收紧就会静默失效；写出来是给后来的人看「这里故意匿名」。
+  # 真正的安全边界不在 RBAC 上——令牌绑定单篇稿件、带有效期、用后即焚，
+  # 外加「GET 无副作用、POST 才执行」，扫描器预取链接不会造成任何状态变化。
+  - apiGroups: [ "api.plugin.halo.run" ]
+    resources: [ "plugins/review" ]
+    resourceNames: [ "PluginPostSignature" ]
+    verbs: [ "get", "create" ]
 ---
 apiVersion: v1alpha1
 kind: Role

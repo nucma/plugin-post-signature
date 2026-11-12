@@ -87,6 +87,65 @@ class SubmissionMcpToolProviderTest {
         verify(acceptService, times(1)).accept("sub-3", "admin");
     }
 
+    @Test
+    @DisplayName("mark_submission_done：状态落库后给投稿人发一次收纳信")
+    void doneToolNotifiesSubmitter() {
+        var submission = submission("sub-4", "APPROVED");
+        when(client.fetch(Submission.class, "sub-4")).thenReturn(Mono.just(submission));
+        when(client.update(any(Submission.class)))
+            .thenAnswer(invocation -> Mono.just(invocation.getArgument(0)));
+        when(mailNotifier.notifyDoneAsync(any(Submission.class))).thenReturn(Mono.empty());
+
+        provider.doDone(Map.of("name", "sub-4")).block();
+
+        assertThat(submission.getSpec().getStatus()).isEqualTo("DONE");
+        verify(mailNotifier, times(1)).notifyDoneAsync(submission);
+    }
+
+    @Test
+    @DisplayName("mark_submission_done：已经是 DONE 时幂等，不再发第二封信")
+    void doneToolIsIdempotent() {
+        var submission = submission("sub-5", "DONE");
+        when(client.fetch(Submission.class, "sub-5")).thenReturn(Mono.just(submission));
+
+        provider.doDone(Map.of("name", "sub-5")).block();
+
+        // 重复点「已处理」不该给投稿人连发通知。
+        verify(mailNotifier, never()).notifyDoneAsync(any());
+        verify(client, never()).update(any());
+    }
+
+    @Test
+    @DisplayName("mark_submission_done：已驳回的稿件拒绝收纳且不发信")
+    void doneToolRejectsRejectedSubmission() {
+        when(client.fetch(Submission.class, "sub-6"))
+            .thenReturn(Mono.just(submission("sub-6", "REJECTED")));
+
+        var error = provider.doDone(Map.of("name", "sub-6")).onErrorResume(e -> Mono.empty())
+            .block();
+
+        assertThat(error).isNull();
+        verify(mailNotifier, never()).notifyDoneAsync(any());
+        verify(client, never()).update(any());
+    }
+
+    @Test
+    @DisplayName("restore_submission_pending：改回待处理但绝不发信")
+    void pendingToolNeverNotifies() {
+        var submission = submission("sub-7", "DONE");
+        when(client.fetch(Submission.class, "sub-7")).thenReturn(Mono.just(submission));
+        when(client.update(any(Submission.class)))
+            .thenAnswer(invocation -> Mono.just(invocation.getArgument(0)));
+
+        provider.doPending(Map.of("name", "sub-7")).block();
+
+        assertThat(submission.getSpec().getStatus()).isEqualTo("PENDING");
+        // 撤销动作不该惊动投稿人——这是 pending 与 done/reject 的关键区别。
+        verify(mailNotifier, never()).notifyDoneAsync(any());
+        verify(mailNotifier, never()).notifyRejectedAsync(any(), any());
+        verify(mailNotifier, never()).notifyAcceptedAsync(any(), any());
+    }
+
     private static Submission submission(String name, String status) {
         var metadata = new Metadata();
         metadata.setName(name);

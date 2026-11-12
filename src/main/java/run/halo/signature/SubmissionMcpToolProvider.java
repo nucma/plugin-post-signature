@@ -36,6 +36,8 @@ import run.halo.mcpserver.api.McpToolResult;
  *   <li>{@code get_submission} 读一篇投稿全文。</li>
  *   <li>{@code reject_submission} 驳回（带理由，会发邮件给投稿人）。</li>
  *   <li>{@code accept_submission} 采纳（生成文章草稿并回填关联）。</li>
+ *   <li>{@code mark_submission_done} 标记已处理（发通知；已驳回需先恢复）。</li>
+ *   <li>{@code restore_submission_pending} 恢复为待处理（不发通知的撤销动作）。</li>
  *   <li>{@code send_test_mail} 向后台设置的收稿邮箱发测试邮件，验证邮件配置。</li>
  * </ul>
  *
@@ -65,7 +67,8 @@ public class SubmissionMcpToolProvider implements McpToolProvider {
     @Override
     public Flux<McpToolDefinition> tools() {
         return Flux.just(listSubmissionsTool(), getSubmissionTool(),
-            rejectSubmissionTool(), acceptSubmissionTool(), sendTestMailTool());
+            rejectSubmissionTool(), acceptSubmissionTool(),
+            doneSubmissionTool(), pendingSubmissionTool(), sendTestMailTool());
     }
 
     // ---------- 权限 ----------
@@ -183,6 +186,45 @@ public class SubmissionMcpToolProvider implements McpToolProvider {
             .annotations(McpToolAnnotations.defaults("Accept a submission"))
             .permission(invocation -> canManage())
             .handler(invocation -> execute(invocation, canManage(), this::doAccept))
+            .build();
+    }
+
+    private McpToolDefinition doneSubmissionTool() {
+        return McpToolDefinition.builder()
+            .name("mark_submission_done")
+            .title("Mark a submission as handled")
+            .description("Mark a submission as DONE and email the submitter. Already-DONE "
+                + "submissions are returned as-is without sending a second email; REJECTED "
+                + "ones must be restored to PENDING first.")
+            .displayTitle("标记已处理")
+            .displayDescription("把投稿标记为已处理并邮件通知投稿人；已驳回的稿件需先恢复为待处理。"
+                + "需投稿管理权限。")
+            .category("投稿审核")
+            .inputSchema(objectSchema(Map.of(
+                "name", stringProperty("Submission metadata name.")),
+                List.of("name")))
+            .annotations(McpToolAnnotations.defaults("Mark a submission as handled"))
+            .permission(invocation -> canManage())
+            .handler(invocation -> execute(invocation, canManage(), this::doDone))
+            .build();
+    }
+
+    private McpToolDefinition pendingSubmissionTool() {
+        return McpToolDefinition.builder()
+            .name("restore_submission_pending")
+            .title("Restore a submission to pending")
+            .description("Move a submission back to PENDING without notifying anyone. Use it to "
+                + "undo a mistaken accept, reject or done.")
+            .displayTitle("恢复为待处理")
+            .displayDescription("把投稿状态改回待处理，不发任何通知，用于撤销误操作。"
+                + "需投稿管理权限。")
+            .category("投稿审核")
+            .inputSchema(objectSchema(Map.of(
+                "name", stringProperty("Submission metadata name.")),
+                List.of("name")))
+            .annotations(McpToolAnnotations.defaults("Restore a submission to pending"))
+            .permission(invocation -> canManage())
+            .handler(invocation -> execute(invocation, canManage(), this::doPending))
             .build();
     }
 
@@ -318,6 +360,58 @@ public class SubmissionMcpToolProvider implements McpToolProvider {
                 "Submission accepted, draft post created: " + result.postName()))
             .onErrorResume(IllegalArgumentException.class, e ->
                 Mono.just(McpToolResult.error("INVALID_ARGUMENT", e.getMessage())));
+    }
+
+    Mono<McpToolResult> doDone(Map<String, Object> args) {
+        var name = requireString(args, "name");
+        return client.fetch(Submission.class, name)
+            .switchIfEmpty(Mono.error(() -> new McpToolException("NOT_FOUND",
+                "Submission not found: " + name)))
+            .flatMap(submission -> {
+                var spec = submission.getSpec();
+                if (spec == null) {
+                    return Mono.error(() -> new McpToolException("INVALID_ARGUMENT",
+                        "Submission has no spec."));
+                }
+                if ("REJECTED".equals(spec.getStatus())) {
+                    return Mono.error(() -> new McpToolException("INVALID_ARGUMENT",
+                        "A rejected submission cannot be marked as done. "
+                            + "Restore it to PENDING first."));
+                }
+                if ("DONE".equals(spec.getStatus())) {
+                    // 幂等：重复调用不再发第二封「已收纳」邮件。
+                    return Mono.just(submission);
+                }
+                spec.setStatus("DONE");
+                return client.update(submission)
+                    .flatMap(updated -> mailNotifier.notifyDoneAsync(updated)
+                        .thenReturn(updated));
+            })
+            .map(updated -> McpToolResult.success(
+                Map.<String, Object>of("name", updated.getMetadata().getName(),
+                    "status", "DONE"),
+                "Submission marked as handled"));
+    }
+
+    Mono<McpToolResult> doPending(Map<String, Object> args) {
+        var name = requireString(args, "name");
+        return client.fetch(Submission.class, name)
+            .switchIfEmpty(Mono.error(() -> new McpToolException("NOT_FOUND",
+                "Submission not found: " + name)))
+            .flatMap(submission -> {
+                var spec = submission.getSpec();
+                if (spec == null) {
+                    return Mono.error(() -> new McpToolException("INVALID_ARGUMENT",
+                        "Submission has no spec."));
+                }
+                spec.setStatus("PENDING");
+                // 恢复待处理是撤销动作，按设计不发任何通知。
+                return client.update(submission);
+            })
+            .map(updated -> McpToolResult.success(
+                Map.<String, Object>of("name", updated.getMetadata().getName(),
+                    "status", "PENDING"),
+                "Submission restored to pending"));
     }
 
     private Mono<McpToolResult> doSendTestMail() {

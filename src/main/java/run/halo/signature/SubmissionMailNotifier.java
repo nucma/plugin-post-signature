@@ -20,6 +20,7 @@ import reactor.core.scheduler.Schedulers;
 import run.halo.app.core.extension.notification.Reason;
 import run.halo.app.core.extension.notification.Subscription;
 import run.halo.app.extension.Metadata;
+import run.halo.app.extension.ReactiveExtensionClient;
 import run.halo.app.infra.ExternalLinkProcessor;
 import run.halo.app.notification.NotificationCenter;
 import run.halo.app.notification.NotificationReasonEmitter;
@@ -75,6 +76,9 @@ public class SubmissionMailNotifier {
     /** 通知中心卡住时不能让线程无限 pending，超时即放弃本次通知。 */
     static final Duration NOTIFY_TIMEOUT = Duration.ofSeconds(10);
 
+    /** 快捷审核链接默认有效期（7 天）。 */
+    static final Duration DEFAULT_QUICK_REVIEW_TTL = Duration.ofDays(7);
+
     /** 测试邮件标题，方便收件人一眼认出这是配置验证而非真实投稿。 */
     static final String TEST_MAIL_TITLE = "测试邮件";
 
@@ -86,6 +90,8 @@ public class SubmissionMailNotifier {
     private final NotificationCenter notificationCenter;
     private final ExternalLinkProcessor externalLinkProcessor;
     private final ReactiveSettingFetcher settingFetcher;
+    /** 签发快捷审核令牌要把注解写回稿件，所以这里需要写权限。 */
+    private final ReactiveExtensionClient client;
 
     /** 后台「投稿」设置组。 */
     @lombok.Data
@@ -100,6 +106,10 @@ public class SubmissionMailNotifier {
         private boolean submitByEmail = true;
         /** 投稿页是否展示在线表单，同时决定公开提交接口是否放行。 */
         private boolean submitByWeb = true;
+        /** 新投稿通知邮件里是否附带免登录「采纳 / 驳回」按钮（默认关）。 */
+        private boolean mailQuickReview = false;
+        /** 快捷审核链接有效期（小时）；用 Integer 以便区分「没配」与「配了 0」。 */
+        private Integer mailQuickReviewTtlHours = (int) DEFAULT_QUICK_REVIEW_TTL.toHours();
     }
 
     private Mono<SubmissionConfig> config() {
@@ -127,6 +137,9 @@ public class SubmissionMailNotifier {
         // 不能只靠字段初始化（Jackson 反序列化与 defaultIfEmpty 走的是两条路径）。
         cfg.setSubmitByEmail(true);
         cfg.setSubmitByWeb(true);
+        // 快捷审核默认关：免登录审核等于「拿到邮件就能改状态」，必须站长主动开。
+        cfg.setMailQuickReview(false);
+        cfg.setMailQuickReviewTtlHours((int) DEFAULT_QUICK_REVIEW_TTL.toHours());
         return cfg;
     }
 
@@ -277,7 +290,61 @@ public class SubmissionMailNotifier {
         attributes.put("manageUrl",
             externalLinkProcessor.processLink("/console/plugins/PluginPostSignature"));
         return staffEmails().flatMap(emails ->
-            emitTo(emails, SUBMISSION_REASON, subject, attributes));
+            quickReviewAttributes(submission).flatMap(reviewAttributes -> {
+                attributes.putAll(reviewAttributes);
+                return emitTo(emails, SUBMISSION_REASON, subject, attributes);
+            }));
+    }
+
+    /**
+     * 给新投稿通知邮件补上「免登录快捷审核」的三个链接。
+     *
+     * <p>令牌签在稿件自身的注解上（见 {@link ReviewTokens}），所以这里要先落库再拿链接；
+     * 落库失败就退化成「这封邮件没有按钮」，而不是让整封通知发不出去——管理员仍然可以
+     * 点「前往后台查看」。</p>
+     *
+     * <p>两个返回空 Map 的情况：① 后台没开这个开关（默认关）；
+     * ② 稿件还没落库（测试邮件用的是合成实体，没有 uid，签出来的链接点开只会 404）。</p>
+     */
+    private Mono<Map<String, Object>> quickReviewAttributes(Submission submission) {
+        return config().flatMap(cfg -> {
+            if (!cfg.isMailQuickReview()) {
+                return Mono.<Map<String, Object>>just(Map.of());
+            }
+            // 落库过的稿件才有 version（Halo 写入时置 1），合成实体（测试邮件）没有，
+            // 给它签令牌只会签出一个点开就 404 的链接。
+            if (submission.getMetadata() == null
+                || submission.getMetadata().getVersion() == null) {
+                return Mono.<Map<String, Object>>just(Map.of());
+            }
+            var ttlHours = ReviewTokens.clampTtlHours(cfg.getMailQuickReviewTtlHours());
+            var token = ReviewTokens.assign(submission, Instant.now(),
+                Duration.ofHours(ttlHours));
+            return client.update(submission)
+                .map(saved -> {
+                    var base = "/apis/api.plugin.halo.run/v1alpha1"
+                        + SubmissionReviewEndpoint.BASE_PATH
+                        + "?name=" + saved.getMetadata().getName()
+                        + "&token=" + token;
+                    Map<String, Object> attributes = new HashMap<>();
+                    attributes.put("reviewUrl", externalLinkProcessor.processLink(base));
+                    attributes.put("acceptUrl",
+                        externalLinkProcessor.processLink(base + "&action=accept"));
+                    attributes.put("rejectUrl",
+                        externalLinkProcessor.processLink(base + "&action=reject"));
+                    attributes.put("reviewTtlHours", String.valueOf(ttlHours));
+                    // 整句由后端拼好再交给模板：纯文本体的行内表达式里做多段字符串
+                    // 拼接会让 Thymeleaf 整行放弃渲染（实测会原样输出 [(${...})]）。
+                    attributes.put("reviewTtlText",
+                        "链接有效期 " + ttlHours + " 小时，且只能用一次。");
+                    return attributes;
+                })
+                .onErrorResume(error -> {
+                    // 并发更新撞车（比如管理员恰好同时在处理这篇稿）不该拖累通知。
+                    log.warn("签发快捷审核令牌失败，本次通知不带审核按钮: {}", error.toString());
+                    return Mono.just(Map.of());
+                });
+        });
     }
 
     /** 给投稿人发「投稿已收到」回执；联系方式不是邮箱就跳过。 */

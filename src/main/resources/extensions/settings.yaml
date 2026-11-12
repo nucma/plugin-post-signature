@@ -37,6 +37,20 @@ spec:
           label: 网站投稿（在线表单）
           help: 关闭后在投稿页隐藏在线表单，并拒绝接口提交；只留邮件投稿时用
           value: true
+        - $formkit: checkbox
+          name: mailQuickReview
+          key: mailQuickReview
+          label: 邮件免登录审核
+          help: 开启后「新投稿」通知邮件里会多出「采纳 / 驳回」按钮，点开无需登录即可处理。邮件被转发就等于把审核权转出去，默认关闭；确认收稿邮箱只有编辑部在用再打开
+          value: false
+        - $formkit: number
+          name: mailQuickReviewTtlHours
+          key: mailQuickReviewTtlHours
+          label: 审核链接有效期（小时）
+          help: 默认 168（7 天），最长 720（30 天）。过期后链接失效，需到后台处理或重新发信；审核链接一次有效，用过或重新发信后旧链接自动作废
+          value: 168
+          min: 1
+          max: 720
 
 # 不要再在这里声明同名 ConfigMap（plugin-post-signature-configmap）作为默认值。
 # Halo 启动插件时，扩展加载器与 PluginReconciler 会同时初始化这个 ConfigMap，

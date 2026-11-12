@@ -4,6 +4,29 @@
 
 ---
 
+## [0.0.9] - 2026-11-12
+
+*影响面：新增「邮件免登录审核」（默认关闭）与两个 MCP 工具；既有投稿、划线、署名数据与后台流程不受影响；接口只增不改，新增端点仅在开关打开后才会出现在邮件里。*
+
+### 新增（中）
+
+- **邮件免登录审核**：新投稿通知邮件里多出「采纳这篇投稿 / 驳回」两个按钮，点开无需登录即可处理。新设置组字段 `mailQuickReview`（默认 **关闭**）与 `mailQuickReviewTtlHours`（默认 168 小时，上限 720）。关闭时邮件与 0.0.8 完全一致，不生成任何令牌。
+- **审核令牌**：新增 `ReviewTokens`，签发 32 字节随机令牌（base64url 无填充，43 字符），只存放在投稿自身的 annotations 上——`nucma.cn/review-token` / `-exp` / `nucma.cn/reviewed-by` / `-at` / `-from`。比对走 `MessageDigest.isEqual` 常量时间；不引入 HMAC 密钥，避免密钥落进 Setting（设置项对管理员可见）或 ConfigMap（有乐观锁）。
+- **审核端点**：新增公开端点 `GET|POST /apis/api.plugin.halo.run/v1alpha1/plugins/PluginPostSignature/review`。**GET 只渲染确认页、绝不改状态**（Outlook / 企业邮件网关 / Defender 会预取邮件里每个链接，GET 有副作用就会「邮件刚到就被采纳」）；**POST 才执行**。确认页展示标题、署名、联系方式、类型、链接、提交时间、状态与 600 字正文摘录，所有访客数据统一过五字符转义。
+- **一次性闸门双保险**：成功后 ① `ReviewTokens.clear()` 抹掉令牌；② 只允许 `PENDING` 状态执行——即使清注解失败，重复提交也会因状态不符被拒，不会二次采纳。已处理的稿件 GET 仍返回 200（管理员点旧邮件要看到「已处理」而不是报错页），POST 返回 409。
+- **端点安全头**：`Cache-Control: no-store`、`Referrer-Policy: no-referrer`（令牌在 query 里，防漏进第三方日志）、`X-Robots-Tag: noindex, nofollow, noarchive`（防搜索引擎收录）、`X-Content-Type-Options: nosniff`；响应类型显式写 `text/html;charset=UTF-8`，否则部分邮件内置浏览器按 latin-1 渲染成乱码。
+- **MCP 补两个工具**：`mark_submission_done`（标记已处理并通知投稿人，已是 `DONE` 时幂等返回，`REJECTED` 拒绝）与 `restore_submission_pending`（恢复待处理，**不发任何通知**）。工具总数 5 → 7，与后台按钮能力对齐。
+- **审核留痕**：审核成功后写入 `reviewed-by`（固定「邮件快捷审核」）、`reviewed-at`（ISO 时间）、`reviewed-from`（来源 IP），后台可直接看出这篇是从邮件点的而不是后台点的。
+
+### 说明
+
+- **纯文本邮件里的有效期文案由后端拼好**：Thymeleaf 的行内表达式 `[(${...})]` 里做两段以上字符串拼约会**整行原样输出**（不报错，只在真收到信时才看得见 `[(${...})]`）。因此新增通知属性 `reviewTtlText`，整句在 Java 侧拼好后模板只放一个变量。**关闭开关时的邮件已实测与 0.0.8 完全一致，无任何模板残留。**
+- **默认关闭是刻意的**：邮件被转发就等于把审核权转出去。设置项 help 里写明了「确认收稿邮箱只有编辑部在用再打开」。打开后链接有效期默认 7 天，过期需回后台处理或重新发信；重新发信会覆盖旧令牌，旧链接自动作废。
+- **匿名角色放行**：`roleTemplate.yaml` 给 anonymous 加了 `plugins/review` 的 `get` / `create`。注释里写明真正的安全边界不在 RBAC 上，而在「令牌 + GET 无副作用 + 一次性闸门」三层。
+- **测试**：新增 `ReviewTokensTest`（8 例）+ `SubmissionReviewEndpointTest`（9 例），全套 40 例全绿（0.0.8 为 19 例）。关键断言是预取场景零副作用：`verify(client, never()).update(any())` / `never()).create(any())` / 两个通知器方法 `never()`。
+
+---
+
 ## [0.0.8] - 2026-11-12
 
 *影响面：合入 cqxql 分支的投稿通知链路改造（管理员抄送 / 多收件人 / 投稿回执 / 收纳通知 / 后台动作端点），并新增「投稿方式」开关。既有划线、署名、投稿数据不受影响；接口只增不改。*
