@@ -198,14 +198,14 @@ function closeDetail() {
         <template #end>
           <VEntityField class=":uno: w-48 min-w-48">
             <template #description>
-              <span class=":uno: block w-full truncate text-sm text-gray-500">
+              <span class=":uno: block w-full truncate text-sm text-gray-500" :title="submission.spec.contact || '未填写联系方式'">
                 {{ submission.spec.contact || "未填写联系方式" }}
               </span>
             </template>
           </VEntityField>
           <VEntityField class=":uno: w-32 min-w-32">
             <template #description>
-              <span class=":uno: whitespace-nowrap text-sm text-gray-500 tabular-nums">
+              <span class=":uno: whitespace-nowrap text-sm text-gray-500 tabular-nums" :title="formatDatetime(submission.metadata.creationTimestamp)">
                 {{ formatDatetime(submission.metadata.creationTimestamp) }}
               </span>
             </template>

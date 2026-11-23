@@ -239,6 +239,7 @@ async function doReject() {
 .submission-detail__reject-input {
   width: 100%;
   padding: 8px 10px;
+  font-family: inherit;
   font-size: 14px;
   line-height: 1.6;
   color: #111827;

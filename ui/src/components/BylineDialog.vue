@@ -157,6 +157,7 @@ function isConflictError(error: unknown): boolean {
 .byline-dialog__input {
   width: 100%;
   padding: 8px 10px;
+  font-family: inherit;
   font-size: 14px;
   color: #111827;
   background: #fff;
