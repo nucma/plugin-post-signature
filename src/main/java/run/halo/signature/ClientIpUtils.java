@@ -49,24 +49,16 @@ public final class ClientIpUtils {
      */
     private static InetSocketAddress connectionRemoteAddress(
         org.springframework.http.server.reactive.ServerHttpRequest request) {
+        // Spring 官方静态解包：递归穿过 mutate/decorator 包装（Halo native 转发头策略会
+        // mutate 请求改写 remoteAddress），拿到最底层 Reactor Netty 原生请求。
         Object nativeRequest = null;
         try {
-            var method = request.getClass().getMethod("getNativeRequest");
-            // Spring 7 的 ReactorServerHttpRequest 是 package-private 类；其 public 方法从
-            // 插件包直接反射调用会抛 IllegalAccessException，必须放开访问才能拿到原生请求。
-            method.setAccessible(true);
-            nativeRequest = method.invoke(request);
+            nativeRequest = org.springframework.http.server.reactive.ServerHttpRequestDecorator
+                .getNativeRequest(request);
         } catch (Throwable ignored) {
-            // 测试替身可能没有原生请求访问器，回落到 Spring 包装后的地址。
+            // 测试替身不是 Reactor 请求，回落到 Spring 包装后的地址。
         }
         if (nativeRequest instanceof reactor.netty.http.server.HttpServerRequest nettyRequest) {
-            SocketAddress address = nettyRequest.connectionRemoteAddress();
-            if (address instanceof InetSocketAddress inetSocketAddress
-                && inetSocketAddress.getAddress() != null) {
-                return inetSocketAddress;
-            }
-        }
-        if (request instanceof reactor.netty.http.server.HttpServerRequest nettyRequest) {
             SocketAddress address = nettyRequest.connectionRemoteAddress();
             if (address instanceof InetSocketAddress inetSocketAddress
                 && inetSocketAddress.getAddress() != null) {

@@ -4,6 +4,12 @@
 
 ---
 
+## [0.0.15] - 2026-11-24
+
+### 修复（小）
+
+- XFF 限流绕过终版修复。生产诊断确证 Halo native 策略会 `mutate()` 请求改写 remoteAddress 为可伪造的 XFF 最左值，手写反射/`setAccessible` 均拿不到被包装的原生请求。改用 Spring 官方 `ServerHttpRequestDecorator.getNativeRequest()` 递归解包，取 Reactor Netty TCP 真实对端（127.0.0.1 nginx），只读 XFF 最右真实 IP。生产实测轮换伪造 XFF 第 11 次起稳定 429。
+
 ## [0.0.14] - 2026-11-24
 
 ### 修复（小）
