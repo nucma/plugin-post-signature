@@ -2,6 +2,7 @@ package run.halo.signature;
 
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.SocketAddress;
 import java.util.Locale;
 
 import org.springframework.web.reactive.function.server.ServerRequest;
@@ -30,12 +31,39 @@ public final class ClientIpUtils {
 
     /** 从 ServerRequest 解析客户端 IP；解析不出时返回 {@code unknown}。 */
     public static String of(ServerRequest request) {
-        return resolve(request.remoteAddress()
-            .orElseGet(() -> request.exchange().getRequest().getRemoteAddress()),
-            request.headers()::firstHeader);
+        InetSocketAddress peer = null;
+        try {
+            peer = connectionRemoteAddress(request.exchange().getRequest());
+        } catch (Throwable ignored) {
+            // 测试替身可能没有 exchange，回落到 ServerRequest 自带地址。
+        }
+        if (peer == null) {
+            peer = request.remoteAddress().orElse(null);
+        }
+        return resolve(peer, request.headers()::firstHeader);
     }
 
-    private static String resolve(InetSocketAddress remoteAddress,
+    /**
+     * Halo 2.27 的 forward-headers-strategy=native 会把 Spring remoteAddress 改写成 XFF
+     * 最左值（客户端可伪造），所以信任边界必须取 Reactor Netty 的 TCP 层真实对端。
+     */
+    private static InetSocketAddress connectionRemoteAddress(
+        org.springframework.http.server.reactive.ServerHttpRequest request) {
+        try {
+            if (request instanceof reactor.netty.http.server.HttpServerRequest nettyRequest) {
+                SocketAddress address = nettyRequest.connectionRemoteAddress();
+                if (address instanceof InetSocketAddress inetSocketAddress
+                    && inetSocketAddress.getAddress() != null) {
+                    return inetSocketAddress;
+                }
+            }
+        } catch (Throwable ignored) {
+            // 非 Netty 容器或未来 API 变动时静默回落，限流 key 不能因此抛错。
+        }
+        return request.getRemoteAddress();
+    }
+
+    static String resolve(InetSocketAddress remoteAddress,
         java.util.function.Function<String, String> firstHeader) {
         if (remoteAddress != null && remoteAddress.getAddress() != null) {
             // 只有来自本机/内网反向代理的请求才读取转发头，避免公网调用方伪造 IP。
