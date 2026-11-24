@@ -49,16 +49,25 @@ public final class ClientIpUtils {
      */
     private static InetSocketAddress connectionRemoteAddress(
         org.springframework.http.server.reactive.ServerHttpRequest request) {
+        Object nativeRequest = null;
         try {
-            if (request instanceof reactor.netty.http.server.HttpServerRequest nettyRequest) {
-                SocketAddress address = nettyRequest.connectionRemoteAddress();
-                if (address instanceof InetSocketAddress inetSocketAddress
-                    && inetSocketAddress.getAddress() != null) {
-                    return inetSocketAddress;
-                }
-            }
+            nativeRequest = request.getClass().getMethod("getNativeRequest").invoke(request);
         } catch (Throwable ignored) {
-            // 非 Netty 容器或未来 API 变动时静默回落，限流 key 不能因此抛错。
+            // 测试替身可能没有原生请求访问器，回落到 Spring 包装后的地址。
+        }
+        if (nativeRequest instanceof reactor.netty.http.server.HttpServerRequest nettyRequest) {
+            SocketAddress address = nettyRequest.connectionRemoteAddress();
+            if (address instanceof InetSocketAddress inetSocketAddress
+                && inetSocketAddress.getAddress() != null) {
+                return inetSocketAddress;
+            }
+        }
+        if (request instanceof reactor.netty.http.server.HttpServerRequest nettyRequest) {
+            SocketAddress address = nettyRequest.connectionRemoteAddress();
+            if (address instanceof InetSocketAddress inetSocketAddress
+                && inetSocketAddress.getAddress() != null) {
+                return inetSocketAddress;
+            }
         }
         return request.getRemoteAddress();
     }
