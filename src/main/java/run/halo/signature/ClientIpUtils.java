@@ -51,7 +51,11 @@ public final class ClientIpUtils {
         org.springframework.http.server.reactive.ServerHttpRequest request) {
         Object nativeRequest = null;
         try {
-            nativeRequest = request.getClass().getMethod("getNativeRequest").invoke(request);
+            var method = request.getClass().getMethod("getNativeRequest");
+            // Spring 7 的 ReactorServerHttpRequest 是 package-private 类；其 public 方法从
+            // 插件包直接反射调用会抛 IllegalAccessException，必须放开访问才能拿到原生请求。
+            method.setAccessible(true);
+            nativeRequest = method.invoke(request);
         } catch (Throwable ignored) {
             // 测试替身可能没有原生请求访问器，回落到 Spring 包装后的地址。
         }
