@@ -3,7 +3,7 @@ kind: Plugin
 metadata:
   name: PluginPostSignature
 spec:
-  version: 0.0.13
+  version: 0.0.14
   requires: ">=2.27.0"
   pluginDependencies:
     # MCP Server 在场时投稿 MCP 工具自动加入工具目录；不在场不影响插件启动。

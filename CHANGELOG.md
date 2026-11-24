@@ -4,6 +4,12 @@
 
 ---
 
+## [0.0.14] - 2026-11-24
+
+### 修复（小）
+
+- 修掉 XFF 限流绕过的真正根因：Spring 7 的 `ReactorServerHttpRequest` 是 package-private 类，public `getNativeRequest()` 从插件包反射调用抛 `IllegalAccessException` 被吞掉，回落到被 Halo native 改写的 `remoteAddress`（XFF 最左可伪造值）。反射补 `setAccessible(true)`，生产轮换伪造 XFF 复测第 12 次起稳定 429。
+
 ## [0.0.13] - 2026-11-24
 
 ### 修复（小）
