@@ -2,15 +2,16 @@
 import { computed, onMounted, ref, watch } from "vue";
 import {
   Dialog,
+  IconArrowDown,
   IconRefreshLine,
   Toast,
   VButton,
+  VDropdown,
+  VDropdownItem,
   VEmpty,
-  VEntity,
-  VEntityContainer,
-  VEntityField,
   VLoading,
   VPagination,
+  VPageHeader,
   VStatusDot,
 } from "@halo-dev/components";
 import {
@@ -153,119 +154,127 @@ function closeDetail() {
 
 <template>
   <div>
-    <div class=":uno: flex flex-col gap-3 border-b border-gray-100 bg-gray-50 px-4 py-3 md:flex-row md:items-center md:justify-between">
-      <div class=":uno: flex items-center gap-2 text-sm text-gray-500">
-        共 {{ total }} 篇投稿
-      </div>
-      <div class=":uno: flex items-center gap-2">
-        <select
-          v-model="statusFilter"
-          class=":uno: rounded-md border border-gray-200 bg-white px-3 py-1.5 text-sm text-gray-700 outline-none"
-        >
-          <option v-for="opt in statusOptions" :key="String(opt.value)" :value="opt.value">
-            {{ opt.label }}
-          </option>
-        </select>
-        <VButton v-tooltip="'刷新'" aria-label="刷新投稿列表" size="sm" ghost @click="fetchList">
+    <VPageHeader title="投稿管理">
+      <template #icon>
+        <IconRefreshLine class=":uno: h-5 w-5" />
+      </template>
+      <template #actions>
+        <VButton v-tooltip="'刷新'" aria-label="刷新投稿列表" size="sm" type="secondary" @click="fetchList">
           <template #icon>
             <IconRefreshLine class=":uno: h-4 w-4" />
           </template>
+          刷新
         </VButton>
+      </template>
+    </VPageHeader>
+
+    <div class="gn-submissions :uno: space-y-4 p-4">
+      <!-- 状态说明 + 筛选：晚安后台浅紫面板 -->
+      <div class=":uno: flex flex-col gap-3 rounded-xl p-4 md:flex-row md:items-center md:justify-between" style="background:#fff;border:1px solid #efe9f6">
+        <div class=":uno: flex items-center gap-2 text-sm" style="color:#6b5a80">
+          共 {{ total }} 篇投稿
+        </div>
+        <div class=":uno: flex items-center gap-2">
+          <VDropdown placement="bottom-end" :distance="6">
+            <button
+              type="button"
+              class=":uno: inline-flex h-8 w-32 cursor-pointer items-center justify-between gap-2 rounded-lg border px-2.5 text-sm transition-colors" style="border-color:#d8cbec;background:#faf7fd;color:#4a3a6a"
+            >
+              <span class=":uno: truncate">{{ statusOptions.find((o) => o.value === statusFilter)?.label || "全部状态" }}</span>
+              <IconArrowDown class=":uno: h-3.5 w-3.5 shrink-0" style="color:#8a7fa8" />
+            </button>
+            <template #popper>
+              <VDropdownItem
+                v-for="opt in statusOptions"
+                :key="String(opt.value)"
+                :selected="statusFilter === opt.value"
+                @click="statusFilter = opt.value"
+              >
+                <span class=":uno: whitespace-nowrap">{{ opt.label }}</span>
+              </VDropdownItem>
+            </template>
+          </VDropdown>
+        </div>
+      </div>
+
+      <VLoading v-if="loading" class=":uno: py-16" />
+
+      <VEmpty
+        v-else-if="!filteredItems.length"
+        title="暂无投稿"
+        message="访客通过「投稿文章」页面提交的内容会显示在这里"
+      />
+
+      <!-- 连续表格：晚安后台同款（整块白底 + 表头 + 细线分隔行） -->
+      <div v-else class="gn-table" style="background:#fff;border:1px solid #efe9f6;border-radius:12px;overflow:hidden">
+        <!-- 表头 -->
+        <div class="gn-table-head :uno: grid items-center gap-3 px-4 py-2.5 text-xs font-semibold" style="grid-template-columns:minmax(0,2.2fr) minmax(0,1.4fr) minmax(0,1.1fr) 88px 150px;background:#faf7fd;color:#9a8fae;border-bottom:1px solid #f1edf6">
+          <span>投稿内容</span>
+          <span>联系方式</span>
+          <span>提交时间</span>
+          <span>状态</span>
+          <span class=":uno: text-right">操作</span>
+        </div>
+        <!-- 行 -->
+        <div
+          v-for="submission in filteredItems"
+          :key="submission.metadata.name"
+          class="gn-table-row :uno: grid items-center gap-3 px-4 py-3"
+          style="grid-template-columns:minmax(0,2.2fr) minmax(0,1.4fr) minmax(0,1.1fr) 88px 150px"
+        >
+          <div class=":uno: min-w-0 cursor-pointer" @click="openDetail(submission)">
+            <div class=":uno: truncate text-sm font-semibold" style="color:#4a3a6a">{{ submission.spec.title }}</div>
+            <div class=":uno: mt-1 truncate text-xs" style="color:#9a8fae">
+              {{ [submission.spec.author || '未填写署名', typeText(submission.spec.type), sourceText(submission.spec.source), submission.spec.postName ? '草稿 ' + submission.spec.postName.slice(0, 8) + '…' : null].filter(Boolean).join(' · ') }}
+            </div>
+          </div>
+          <div class=":uno: truncate text-sm" style="color:#6b5a80">{{ submission.spec.contact || '未填写联系方式' }}</div>
+          <div class=":uno: whitespace-nowrap text-sm tabular-nums" style="color:#9a8fae">
+            {{ formatDatetime(submission.metadata.creationTimestamp) }}
+          </div>
+          <div>
+            <VStatusDot :state="statusState(submission.spec.status)" :text="statusText(submission.spec.status)" />
+          </div>
+          <div class=":uno: flex items-center justify-end gap-1.5">
+            <VButton size="sm" type="secondary" @click="openDetail(submission)">详情</VButton>
+            <VDropdown placement="bottom-end" :distance="6">
+              <button
+                type="button"
+                class=":uno: inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-md border bg-white transition-colors hover:bg-[#faf7fd]"
+                style="border-color:#d8cbec;color:#8a7fa8"
+                aria-label="更多操作"
+              >
+                <IconArrowDown class=":uno: h-3.5 w-3.5" />
+              </button>
+              <template #popper>
+                <VDropdownItem v-if="submission.spec.status === 'PENDING'" @click="markDone(submission)">
+                  <span class=":uno: whitespace-nowrap">标记已处理</span>
+                </VDropdownItem>
+                <VDropdownItem v-else-if="submission.spec.status === 'DONE'" @click="markDone(submission)">
+                  <span class=":uno: whitespace-nowrap">恢复为待处理</span>
+                </VDropdownItem>
+                <VDropdownItem v-if="submission.spec.status === 'PENDING'" @click="openDetail(submission)">
+                  <span class=":uno: whitespace-nowrap">驳回</span>
+                </VDropdownItem>
+                <VDropdownItem @click="removeSubmission(submission)">
+                  <span class=":uno: whitespace-nowrap text-red-600">删除</span>
+                </VDropdownItem>
+              </template>
+            </VDropdown>
+          </div>
+        </div>
+      </div>
+
+      <div v-if="total > 0" class=":uno: rounded-xl px-4 py-3" style="background:#fff;border:1px solid #efe9f6">
+        <VPagination
+          v-model:page="page"
+          v-model:size="size"
+          :total="total"
+          :size-options="[20, 30, 50, 100]"
+        />
       </div>
     </div>
 
-    <div v-if="loading" class=":uno: py-16">
-      <VLoading />
-    </div>
-
-    <VEmpty
-      v-else-if="!filteredItems.length"
-      title="暂无投稿"
-      message="访客通过「投稿文章」页面提交的内容会显示在这里"
-    />
-
-    <VEntityContainer v-else>
-      <VEntity v-for="submission in filteredItems" :key="submission.metadata.name">
-        <template #start>
-          <VEntityField
-            :title="submission.spec.title"
-            :description="[submission.spec.author || '未填写署名', typeText(submission.spec.type), sourceText(submission.spec.source), submission.spec.postName ? '草稿 ' + submission.spec.postName.slice(0, 8) + '…' : null].filter(Boolean).join(' · ')"
-            class=":uno: min-w-0 max-w-[32rem] cursor-pointer"
-            @click="openDetail(submission)"
-          />
-        </template>
-
-        <template #end>
-          <VEntityField class=":uno: w-48 min-w-48">
-            <template #description>
-              <span class=":uno: block w-full truncate text-sm text-gray-500" :title="submission.spec.contact || '未填写联系方式'">
-                {{ submission.spec.contact || "未填写联系方式" }}
-              </span>
-            </template>
-          </VEntityField>
-          <VEntityField class=":uno: w-32 min-w-32">
-            <template #description>
-              <span class=":uno: whitespace-nowrap text-sm text-gray-500 tabular-nums" :title="formatDatetime(submission.metadata.creationTimestamp)">
-                {{ formatDatetime(submission.metadata.creationTimestamp) }}
-              </span>
-            </template>
-          </VEntityField>
-          <VEntityField class=":uno: w-24 min-w-24">
-            <template #description>
-              <VStatusDot :state="statusState(submission.spec.status)" :text="statusText(submission.spec.status)" />
-            </template>
-          </VEntityField>
-          <VEntityField class=":uno: w-24 min-w-24">
-            <template #description>
-              <div class=":uno: flex justify-end gap-2">
-                <VButton size="sm" type="secondary" @click="openDetail(submission)">
-                  详情
-                </VButton>
-                <VButton
-                  v-if="submission.spec.status === 'PENDING'"
-                  size="sm"
-                  type="primary"
-                  @click="markDone(submission)"
-                >
-                  已处理
-                </VButton>
-                <VButton
-                  v-else-if="submission.spec.status === 'DONE'"
-                  size="sm"
-                  type="secondary"
-                  @click="markDone(submission)"
-                >
-                  恢复
-                </VButton>
-                <VButton
-                  v-if="submission.spec.status === 'PENDING'"
-                  size="sm"
-                  type="danger"
-                  ghost
-                  @click="openDetail(submission)"
-                >
-                  驳回
-                </VButton>
-                <VButton size="sm" type="danger" ghost @click="removeSubmission(submission)">
-                  删除
-                </VButton>
-              </div>
-            </template>
-          </VEntityField>
-        </template>
-      </VEntity>
-    </VEntityContainer>
-
-    <div v-if="total > 0" class=":uno: border-t border-gray-100 px-4 py-3">
-      <VPagination
-        v-model:page="page"
-        v-model:size="size"
-        :total="total"
-        :size-options="[20, 30, 50, 100]"
-      />
-    </div>
-
-    <!-- 投稿详情弹窗（独立组件，避免 VModal 初次挂载 visible=true 停在 display:none） -->
     <SubmissionDetailModal
       v-if="detail"
       :submission="detail"
@@ -276,4 +285,14 @@ function closeDetail() {
 </template>
 
 <style scoped>
+/* 投稿管理：对齐晚安后台的连续表格 */
+.gn-submissions { color: #4a3a6a; }
+/* 行之间细线分隔，悬浮浅紫高亮 */
+.gn-table-row {
+  border-top: 1px solid #f1edf6;
+  transition: background .15s ease;
+}
+.gn-table-row:hover { background: #fbf9fd; }
+.gn-submissions :deep([class*="status-dot"]) { color: #4a3a6a !important; }
+.gn-submissions :deep([class*="pagination"]) { color: #6b5a80 !important; }
 </style>
