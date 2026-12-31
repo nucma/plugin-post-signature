@@ -29,6 +29,9 @@ class ReviewTokensTest {
             .isEqualTo(ReviewTokens.Verdict.OK);
         assertThat(submission.getMetadata().getAnnotations())
             .containsKeys(ReviewTokens.ANNO_TOKEN, ReviewTokens.ANNO_EXPIRES);
+        assertThat(submission.getMetadata().getAnnotations().get(ReviewTokens.ANNO_TOKEN))
+            .isNotEqualTo(token)
+            .hasSize(64);
     }
 
     @Test

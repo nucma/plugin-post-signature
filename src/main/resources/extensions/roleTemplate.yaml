@@ -25,7 +25,7 @@ rules:
   # 投稿提交 API（游客可提交）：
   # POST /plugins/PluginPostSignature/submissions -> resource=plugins/submissions, verb=create
   - apiGroups: [ "api.plugin.halo.run" ]
-    resources: [ "plugins/submissions" ]
+    resources: [ "plugins/submissions", "plugins/submissions/send-code" ]
     resourceNames: [ "PluginPostSignature" ]
     verbs: [ "create" ]
   # 投稿方式开关（游客可读）：投稿页据此显隐「邮箱投稿」卡片与在线表单
@@ -78,10 +78,11 @@ metadata:
     rbac.authorization.halo.run/dependencies: |
       ["role-template-signature-submission-view"]
 rules:
-  # 投稿实体写操作（删除、标记已处理）
+  # 投稿实体写操作只保留删除（后台列表删除需要）；状态变更一律走动作端点触发邮件，
+  # 因此不授予 update，直接 PUT 实体改状态/改联系方式/改审核令牌会被 403 拒绝。
   - apiGroups: [ "signature.plugin.halo.run" ]
     resources: [ "submissions" ]
-    verbs: [ "update", "delete", "deletecollection" ]
+    verbs: [ "delete", "deletecollection" ]
   # 驳回端点：POST /apis/signature.plugin.halo.run/v1alpha1/submissions/{name}/reject
   # 采纳端点：POST /apis/signature.plugin.halo.run/v1alpha1/submissions/{name}/accept
   # 收纳端点：POST /apis/signature.plugin.halo.run/v1alpha1/submissions/{name}/done

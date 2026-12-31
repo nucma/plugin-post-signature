@@ -107,6 +107,8 @@ public class SubmissionAdminEndpoint implements CustomEndpoint {
                                     + (spec.getStatus() == null ? "未知" : spec.getStatus())));
                         }
                         spec.setStatus("REJECTED");
+                        // 状态变更统一作废邮件快捷审核令牌
+                        ReviewTokens.clear(submission);
                         return client.update(submission)
                             .flatMap(updated -> mailNotifier
                                 .notifyRejectedAsync(updated, reason)
@@ -178,6 +180,7 @@ public class SubmissionAdminEndpoint implements CustomEndpoint {
                     return Mono.just(submission);
                 }
                 spec.setStatus("DONE");
+                ReviewTokens.clear(submission);
                 return client.update(submission)
                     .flatMap(updated -> mailNotifier.notifyDoneAsync(updated)
                         .thenReturn(updated));
@@ -208,6 +211,8 @@ public class SubmissionAdminEndpoint implements CustomEndpoint {
                     return Mono.error(new IllegalArgumentException("投稿数据异常"));
                 }
                 spec.setStatus("PENDING");
+                // 恢复待处理时旧审核令牌作废：必须重新发信签发新令牌才能再用邮件审核
+                ReviewTokens.clear(submission);
                 return client.update(submission);
             })
             .flatMap(updated -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)

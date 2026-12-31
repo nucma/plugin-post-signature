@@ -31,6 +31,8 @@ public class PostSignaturePlugin extends BasePlugin {
 
     private final SchemeManager schemeManager;
     private final HighlightSplitCleaner highlightSplitCleaner;
+    /** 启动时异步清理任务的句柄，stop 时必须取消，避免停用/卸载后继续删改数据。 */
+    private volatile reactor.core.Disposable cleanupTask;
 
     public PostSignaturePlugin(PluginContext pluginContext, SchemeManager schemeManager,
         HighlightSplitCleaner highlightSplitCleaner) {
@@ -65,7 +67,11 @@ public class PostSignaturePlugin extends BasePlugin {
                     ? null : trimToNull(submission.getSpec().getContact())));
         });
         // 旧版随机 name 造成的划线分裂数据：启动后异步清理一次，幂等，不阻塞插件启动。
-        highlightSplitCleaner.runOnce()
+        var previous = cleanupTask;
+        if (previous != null && !previous.isDisposed()) {
+            previous.dispose();
+        }
+        cleanupTask = highlightSplitCleaner.runOnce()
             .subscribeOn(Schedulers.boundedElastic())
             .subscribe(result -> log.info("划线去重任务完成：{}", result),
                 error -> log.warn("划线去重任务失败（不影响插件运行）", error));
@@ -81,6 +87,11 @@ public class PostSignaturePlugin extends BasePlugin {
 
     @Override
     public void stop() {
+        var task = cleanupTask;
+        cleanupTask = null;
+        if (task != null && !task.isDisposed()) {
+            task.dispose();
+        }
         schemeManager.unregister(Scheme.buildFromType(Highlight.class));
         schemeManager.unregister(Scheme.buildFromType(Submission.class));
     }

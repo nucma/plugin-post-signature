@@ -86,6 +86,30 @@ public class SubmissionReviewEndpoint implements CustomEndpoint {
     // ---------- GET：只读确认页 ----------
 
     private Mono<ServerResponse> confirmPage(ServerRequest request) {
+        return requireQuickReview(() -> doConfirmPage(request));
+    }
+
+    /** 邮件快捷审核开关：关闭后已发出的审核链接一律拒绝，不能再改动投稿状态。 */
+    private Mono<ServerResponse> requireQuickReview(java.util.function.Supplier<Mono<ServerResponse>> next) {
+        Mono<SubmissionMailNotifier.SubmissionConfig> cfgMono = mailNotifier.submissionConfig();
+        if (cfgMono == null) {
+            return next.get();
+        }
+        return cfgMono
+            .defaultIfEmpty(quickReviewClosedConfig())
+            .flatMap(cfg -> cfg != null && cfg.isMailQuickReview()
+                ? next.get()
+                : render(403, ReviewPages.result(false, "快捷审核已关闭",
+                    "管理员已关闭邮件快捷审核，请到后台处理投稿。", consoleLink())));
+    }
+
+    private static SubmissionMailNotifier.SubmissionConfig quickReviewClosedConfig() {
+        var cfg = new SubmissionMailNotifier.SubmissionConfig();
+        cfg.setMailQuickReview(false);
+        return cfg;
+    }
+
+    private Mono<ServerResponse> doConfirmPage(ServerRequest request) {
         var name = request.queryParam("name").orElse("");
         var token = request.queryParam("token").orElse("");
         var hint = ReviewPages.Action.of(request.queryParam("action").orElse(null));
@@ -107,7 +131,7 @@ public class SubmissionReviewEndpoint implements CustomEndpoint {
                 }
                 var pending = "PENDING".equals(status);
                 var html = ReviewPages.confirm(submission, pending, hint, consoleLink(),
-                    pending ? null : "这篇稿件已经处理过了，下面的信息仅供核对。");
+                    pending ? null : "这篇稿件已经处理过了，下面的信息仅供核对。", token.trim());
                 return render(200, html);
             })
             .onErrorResume(SubmissionMissingException.class,
@@ -118,6 +142,10 @@ public class SubmissionReviewEndpoint implements CustomEndpoint {
     // ---------- POST：执行 ----------
 
     private Mono<ServerResponse> submitReview(ServerRequest request) {
+        return requireQuickReview(() -> doSubmitReview(request));
+    }
+
+    private Mono<ServerResponse> doSubmitReview(ServerRequest request) {
         var ip = ClientIpUtils.of(request);
         return request.formData()
             .defaultIfEmpty(new LinkedMultiValueMap<>())

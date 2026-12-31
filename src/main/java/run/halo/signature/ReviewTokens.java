@@ -6,16 +6,17 @@ import java.security.SecureRandom;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Base64;
+import java.util.HexFormat;
 
 import org.apache.commons.lang3.StringUtils;
 
 /**
  * 邮件快捷审核令牌：签发、校验、消费。
  *
- * <p><strong>为什么不签 HMAC</strong>：HMAC 方案要求一个长期密钥，插件没有现成的密钥存储
- * （Setting 只有用户可见的配置项，塞进去会出现在后台表单里；写 ConfigMap 注解又要处理
- * 乐观锁重试）。这里把随机令牌直接放在投稿自己的注解上，服务端按 {@code name} 取稿件后
- * 常量时间比对即可——不需要密钥、不需要索引、天然支持「清注解即作废」。</p>
+ * <p>注解只存令牌的 SHA-256 摘要，明文令牌仅在签发后写入邮件审核链接；
+ * 即使只读角色能读取投稿实体，也拿不到可用于审核的明文令牌。
+ * 服务端按 {@code name} 取稿件后计算摘要并常量时间比对——不需要长期密钥、不需要索引、
+ * 天然支持「清注解即作废」。</p>
  *
  * <p>令牌是<strong>一次性的</strong>：审核动作成功后由调用方 {@link #clear(Submission)}
  * 抹掉，同一个链接再点只会得到「链接已失效」。重新发信会签发新令牌，旧链接随之失效。</p>
@@ -62,7 +63,7 @@ final class ReviewTokens {
     static String assign(Submission submission, Instant now, Duration ttl) {
         var token = newToken();
         var annotations = mutableAnnotationsOf(submission);
-        annotations.put(ANNO_TOKEN, token);
+        annotations.put(ANNO_TOKEN, hashOf(token));
         annotations.put(ANNO_EXPIRES, String.valueOf(now.plus(ttl).toEpochMilli()));
         return token;
     }
@@ -124,7 +125,8 @@ final class ReviewTokens {
         if (StringUtils.isBlank(expected)) {
             return Verdict.MISSING;
         }
-        if (StringUtils.isBlank(presented) || !constantTimeEquals(expected, presented.trim())) {
+        if (StringUtils.isBlank(presented)
+            || !constantTimeEquals(expected, hashOf(presented.trim()))) {
             return Verdict.MISMATCH;
         }
         var expires = annotations.get(ANNO_EXPIRES);
@@ -139,6 +141,16 @@ final class ReviewTokens {
             return Verdict.EXPIRED;
         }
         return Verdict.OK;
+    }
+
+    private static String hashOf(String token) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                .digest(token.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest);
+        } catch (Exception e) {
+            throw new IllegalStateException("无法计算审核令牌摘要", e);
+        }
     }
 
     private static boolean constantTimeEquals(String left, String right) {

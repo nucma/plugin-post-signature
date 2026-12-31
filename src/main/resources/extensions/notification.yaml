@@ -133,3 +133,18 @@ spec:
     - name: receiptEmail
       type: string
       description: "收件邮箱（订阅表达式按它匹配，模板可不用）"
+---
+apiVersion: notification.halo.run/v1alpha1
+kind: ReasonType
+metadata:
+  name: submission-verify-code
+spec:
+  displayName: "投稿邮箱验证码"
+  description: "在线投稿前验证投稿人邮箱"
+  properties:
+    - name: code
+      type: string
+      description: "6 位验证码，10 分钟内有效"
+    - name: receiptEmail
+      type: string
+      description: "收件邮箱（订阅表达式按它匹配，模板可不用）"
