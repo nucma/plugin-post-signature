@@ -14,6 +14,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 import org.apache.commons.lang3.StringUtils;
+import org.springframework.data.domain.Sort;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
 import org.springframework.web.reactive.function.server.RouterFunction;
@@ -194,7 +195,7 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
             .andQuery(equal("spec.contact", body.contact()))
             .andQuery(equal("spec.status", "PENDING"))
             .build();
-        return client.listAll(Submission.class, listOptions, null)
+        return client.listAll(Submission.class, listOptions, Sort.unsorted())
             .collectList()
             .flatMap(existing -> existing.isEmpty()
                 ? Mono.empty()
