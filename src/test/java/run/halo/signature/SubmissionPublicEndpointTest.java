@@ -3,6 +3,7 @@ package run.halo.signature;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -84,15 +85,85 @@ class SubmissionPublicEndpointTest {
     }
 
     @Test
-    @DisplayName("设置读不到时投稿方式两者都开，投稿页不会变空白")
-    void submitChannelsFallBackToBothOpen() {
+    @DisplayName("设置读不到时按 fail-closed 返回 web=false，不放开公开投稿")
+    void submitChannelsFailClosedWhenConfigUnavailable() {
         when(mailNotifier.submissionConfig()).thenReturn(Mono.empty());
 
         web.get().uri(CHANNELS).exchange()
             .expectStatus().isOk()
             .expectBody()
             .jsonPath("$.email").isEqualTo(true)
-            .jsonPath("$.web").isEqualTo(true);
+            .jsonPath("$.web").isEqualTo(false);
+    }
+
+    @Test
+    @DisplayName("设置读不到时提交返回 403，不按全开放行")
+    void submitFailsClosedWhenConfigUnavailable() {
+        when(mailNotifier.submissionConfig()).thenReturn(Mono.empty());
+
+        web.post().uri(SUBMIT)
+            .bodyValue(validBody())
+            .exchange()
+            .expectStatus().isForbidden();
+
+        verify(client, never()).create(any());
+    }
+
+    private static final String SEND_CODE = BASE + "/plugins/PluginPostSignature/submissions/send-code";
+
+    @Test
+    @DisplayName("未通过邮箱验证码的在线投稿被拒绝")
+    void submitRequiresEmailCode() {
+        when(mailNotifier.submissionConfig()).thenReturn(Mono.just(config(true, true)));
+
+        web.post().uri(SUBMIT)
+            .bodyValue(validBody())
+            .exchange()
+            .expectStatus().isBadRequest()
+            .expectBody()
+            .jsonPath("$.message").isEqualTo("请先获取并填写邮箱验证码");
+
+        verify(client, never()).create(any());
+    }
+
+    @Test
+    @DisplayName("发送验证码后凭正确验证码可以提交，且验证码一次性消费")
+    void sendCodeThenSubmit() {
+        when(mailNotifier.submissionConfig()).thenReturn(Mono.just(config(true, true)));
+        when(mailNotifier.sendVerifyCode(any(), any())).thenReturn(Mono.empty());
+        when(mailNotifier.notifyAsync(any())).thenReturn(Mono.empty());
+        when(client.listAll(any(), any(), any())).thenReturn(reactor.core.publisher.Flux.empty());
+        when(client.create(any())).thenAnswer(inv -> {
+            var created = (run.halo.signature.Submission) inv.getArgument(0);
+            if (created.getMetadata() == null) {
+                var meta = new run.halo.app.extension.Metadata();
+                meta.setName("sub-1");
+                created.setMetadata(meta);
+            }
+            return Mono.just(created);
+        });
+
+        web.post().uri(SEND_CODE)
+            .bodyValue(Map.of("email", "visitor@example.com"))
+            .exchange()
+            .expectStatus().isOk();
+
+        var codeCaptor = org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(mailNotifier).sendVerifyCode(org.mockito.ArgumentMatchers.eq("visitor@example.com"),
+            codeCaptor.capture());
+        var body = new java.util.HashMap<>(validBody());
+        body.put("emailCode", codeCaptor.getValue());
+        web.post().uri(SUBMIT)
+            .bodyValue(body)
+            .exchange()
+            .expectStatus().isOk();
+
+        // 同一个验证码不能复用
+        web.post().uri(SUBMIT)
+            .bodyValue(body)
+            .exchange()
+            .expectStatus().isBadRequest();
+        verify(client, times(1)).create(any());
     }
 
     private static SubmissionMailNotifier.SubmissionConfig config(boolean email, boolean web) {

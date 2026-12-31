@@ -11,14 +11,14 @@ spec:
           name: receiveEmail
           key: receiveEmail
           label: 收稿邮箱
-          help: 有新投稿时通知发到该邮箱；多个用英文逗号分隔。留空则回退默认 support@nucma.cn
-          value: support@nucma.cn
+          help: 有新投稿时通知发到该邮箱；多个用英文逗号分隔。留空则不发站长通知邮件，请填写本站邮箱
+          value: ''
         - $formkit: email
           name: adminEmail
           key: adminEmail
           label: 管理员抄送邮箱
-          help: 与收稿邮箱一起收「新投稿」通知；多个用英文逗号分隔。留空则回退默认 admin@nucma.cn
-          value: admin@nucma.cn
+          help: 与收稿邮箱一起收「新投稿」通知；多个用英文逗号分隔。留空则不抄送
+          value: ''
         - $formkit: checkbox
           name: notifySubmitter
           key: notifySubmitter
