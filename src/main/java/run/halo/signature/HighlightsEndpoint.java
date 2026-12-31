@@ -78,6 +78,11 @@ public class HighlightsEndpoint implements CustomEndpoint {
     private static final int MAX_SIGN_LENGTH = 64;
     private static final int MAX_POST_NAME_LENGTH = 200;
     private static final int MAX_SIGNERS = 50000;
+    /** 划线偏移上限（文章正文长度上限内），防止 end=Integer.MAX_VALUE 之类的灌水。 */
+    private static final int MAX_OFFSET = 2_000_000;
+    /** 单篇划线列表每页条数默认值与上限，防止单篇划线过多时一次全量返回。 */
+    private static final int DEFAULT_PAGE_SIZE = 200;
+    private static final int MAX_PAGE_SIZE = 500;
 
     /** 单个 IP 每分钟可执行的写操作次数。 */
     static final int WRITE_LIMIT_PER_MINUTE = 10;
@@ -154,9 +159,15 @@ public class HighlightsEndpoint implements CustomEndpoint {
         if (postName.isBlank() || postName.length() > MAX_POST_NAME_LENGTH) {
             return badRequest("postName 参数缺失或非法");
         }
-        return client.listAll(Highlight.class, byPostAndText(postName, null), Sort.unsorted())
+        int page = parsePositiveInt(request.queryParam("page").orElse("1"), 1);
+        int size = Math.min(MAX_PAGE_SIZE,
+            parsePositiveInt(request.queryParam("size").orElse(String.valueOf(DEFAULT_PAGE_SIZE)),
+                DEFAULT_PAGE_SIZE));
+        return client.listAll(Highlight.class, byPostAndTextQuery(postName, null), Sort.unsorted())
             .sort(Comparator.comparing(h -> h.getSpec().getStart() == null
                 ? 0 : h.getSpec().getStart()))
+            .skip((long) (page - 1) * size)
+            .take(size)
             .map(this::toView)
             .collectList()
             .flatMap(list -> ServerResponse.ok()
@@ -169,7 +180,7 @@ public class HighlightsEndpoint implements CustomEndpoint {
     Mono<ServerResponse> submitHighlight(ServerRequest request) {
         return request.bodyToMono(SubmitRequest.class)
             .flatMap(this::validateSubmit)
-            .flatMap(req -> addSignerWithRetry(req.postName, req.text, req.sign)
+            .flatMap(req -> addSignerWithRetry(req.postName, req.text, req.sign, req.start, req.end)
                 .map(saved -> Map.of("name", saved.getMetadata().getName())))
             .flatMap(body -> ServerResponse.ok()
                 .contentType(MediaType.APPLICATION_JSON)
@@ -267,10 +278,27 @@ public class HighlightsEndpoint implements CustomEndpoint {
         if (isBlank(req.sign) || req.sign.length() > MAX_SIGN_LENGTH) {
             return Mono.error(new IllegalArgumentException("sign 缺失或非法"));
         }
-        if (req.start == null || req.end == null || req.start < 0 || req.end <= req.start) {
+        if (req.start == null || req.end == null || req.start < 0 || req.end <= req.start
+            || req.end > MAX_OFFSET) {
             return Mono.error(new IllegalArgumentException("start/end 偏移非法"));
         }
-        return Mono.just(req);
+        // 偏移长度必须与文本长度一致，防止正文与偏移无关的灌水记录
+        if (req.end - req.start != req.text.length()) {
+            return Mono.error(new IllegalArgumentException("start/end 偏移与文本长度不一致"));
+        }
+        // 文章必须真实存在，防止匿名接口给不存在的 postName 灌垃圾数据
+        return client.fetch(run.halo.app.core.extension.content.Post.class, req.postName)
+            .switchIfEmpty(Mono.error(new IllegalArgumentException("文章不存在")))
+            .thenReturn(req);
+    }
+
+    private static int parsePositiveInt(String raw, int fallback) {
+        try {
+            int value = Integer.parseInt(raw == null ? "" : raw.trim());
+            return value > 0 ? value : fallback;
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
     }
 
     private Mono<CancelRequest> validateCancel(CancelRequest req) {
@@ -285,7 +313,7 @@ public class HighlightsEndpoint implements CustomEndpoint {
 
     /* ---------- 存储操作 ---------- */
 
-    private ListOptions byPostAndText(String postName, String text) {
+    static ListOptions byPostAndTextQuery(String postName, String text) {
         var options = new ListOptions();
         var postQuery = equal("spec.postName", postName);
         if (text == null) {
@@ -306,29 +334,30 @@ public class HighlightsEndpoint implements CustomEndpoint {
      * （{@link DataIntegrityViolationException}）后重查索引并复用对方已创建的记录，
      * 不会产生重复划线（此前的随机 name 并发首签会各自建一条，计数被静默分裂）。
      */
-    private Mono<Highlight> findOrCreate(String postName, String text) {
-        return findOrCreate(postName, text, CREATE_CONFLICT_RETRIES);
+    private Mono<Highlight> findOrCreate(String postName, String text, Integer start, Integer end) {
+        return findOrCreate(postName, text, start, end, CREATE_CONFLICT_RETRIES);
     }
 
-    private Mono<Highlight> findOrCreate(String postName, String text, int remainingRetries) {
+    private Mono<Highlight> findOrCreate(String postName, String text, Integer start, Integer end,
+                                         int remainingRetries) {
         return findExisting(postName, text)
             .next()
-            .switchIfEmpty(Mono.defer(() -> createNew(postName, text)
+            .switchIfEmpty(Mono.defer(() -> createNew(postName, text, start, end)
                 .onErrorResume(HighlightsEndpoint::isCreateConflict, error -> {
                     if (remainingRetries <= 0) {
                         return Mono.error(error);
                     }
                     // 冲突方刚创建的记录已随 create 事务写入索引，稍等后重查即可复用
                     return Mono.delay(CREATE_CONFLICT_BACKOFF)
-                        .then(findOrCreate(postName, text, remainingRetries - 1));
+                        .then(findOrCreate(postName, text, start, end, remainingRetries - 1));
                 })));
     }
 
     private Flux<Highlight> findExisting(String postName, String text) {
-        return client.listAll(Highlight.class, byPostAndText(postName, text), Sort.unsorted());
+        return client.listAll(Highlight.class, byPostAndTextQuery(postName, text), Sort.unsorted());
     }
 
-    private Mono<Highlight> createNew(String postName, String text) {
+    private Mono<Highlight> createNew(String postName, String text, Integer start, Integer end) {
         var highlight = new Highlight();
         var metadata = new Metadata();
         // 确定性 name 是幂等的关键；绝不能再设 generateName——
@@ -338,6 +367,8 @@ public class HighlightsEndpoint implements CustomEndpoint {
         var spec = new Highlight.HighlightSpec();
         spec.setPostName(postName);
         spec.setText(text);
+        spec.setStart(start);
+        spec.setEnd(end);
         spec.setSigners(new LinkedHashSet<>());
         spec.setCreatedAt(Instant.now().toString());
         highlight.setSpec(spec);
@@ -411,21 +442,27 @@ public class HighlightsEndpoint implements CustomEndpoint {
      * <p>并发的 cancel 可能把计数减到 0 并删掉记录，此时重试只会一直 fetch 空；
      * 用 findOrCreate 重建能保证这次提交不丢（重建仍是确定性 name，不会分裂计数）。</p>
      */
-    private Mono<Highlight> addSignerWithRetry(String postName, String text, String sign) {
-        return findOrCreate(postName, text)
-            .flatMap(highlight -> persistWithSignerRetry(highlight.getMetadata().getName(), sign)
-                .switchIfEmpty(Mono.defer(() -> rebuildAndAddSigner(postName, text, sign)))
+    private Mono<Highlight> addSignerWithRetry(String postName, String text, String sign,
+                                               Integer start, Integer end) {
+        return findOrCreate(postName, text, start, end)
+            .flatMap(highlight -> persistWithSignerRetry(highlight.getMetadata().getName(), sign, start, end)
+                .switchIfEmpty(Mono.defer(() -> rebuildAndAddSigner(postName, text, sign, start, end)))
                 .onErrorResume(HighlightsEndpoint::isOptimisticLockFailure, error ->
                     client.fetch(Highlight.class, highlight.getMetadata().getName())
                         .hasElement()
                         .flatMap(exists -> exists
                             ? Mono.error(unwrapOptimisticLock(error))
-                            : rebuildAndAddSigner(postName, text, sign))));
+                            : rebuildAndAddSigner(postName, text, sign, start, end))));
     }
 
-    private Mono<Highlight> persistWithSignerRetry(String name, String sign) {
+    private Mono<Highlight> persistWithSignerRetry(String name, String sign, Integer start, Integer end) {
         return Mono.defer(() -> client.fetch(Highlight.class, name)
                 .flatMap(latest -> {
+                    // 合并已有划线时保留首签偏移；历史记录缺偏移则补齐
+                    if (latest.getSpec().getStart() == null) {
+                        latest.getSpec().setStart(start);
+                        latest.getSpec().setEnd(end);
+                    }
                     addSigner(latest.getSpec(), sign);
                     return client.update(latest);
                 }))
@@ -436,9 +473,14 @@ public class HighlightsEndpoint implements CustomEndpoint {
     }
 
     /** 记录被并发删除后的补救：重建（或复用并发对手刚建好的记录）后写入签名，只再试一次。 */
-    private Mono<Highlight> rebuildAndAddSigner(String postName, String text, String sign) {
-        return findOrCreate(postName, text)
+    private Mono<Highlight> rebuildAndAddSigner(String postName, String text, String sign,
+                                                Integer start, Integer end) {
+        return findOrCreate(postName, text, start, end)
             .flatMap(rebuilt -> {
+                if (rebuilt.getSpec().getStart() == null) {
+                    rebuilt.getSpec().setStart(start);
+                    rebuilt.getSpec().setEnd(end);
+                }
                 addSigner(rebuilt.getSpec(), sign);
                 return client.update(rebuilt);
             })

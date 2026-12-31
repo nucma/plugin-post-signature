@@ -48,13 +48,42 @@ public class SubmissionAcceptService {
     }
 
     /**
-     * 采纳投稿：生成文章草稿并把投稿状态置为 APPROVED。
+     * 采纳投稿：先用乐观锁把状态抢占为中间态 {@code APPROVING}，再生成草稿、回填并置 APPROVED。
+     *
+     * <p>并发双路采纳同一投稿时只有一路能抢到 {@code APPROVING}，另一路得到「正在被处理」；
+     * 中途任一步失败都会删除已建的 Post/Snapshot 并把状态回滚为 PENDING，可安全重试。
+     * Post 的 metadata.name 由投稿名确定性派生，重试不会产生第二篇草稿。</p>
      *
      * @param submissionName 投稿 metadata.name
      * @param operator 执行采纳的后台用户名（写入文章 spec.owner）
      * @return 采纳结果（文章名 + 投稿名）
      */
     public Mono<AcceptResult> accept(String submissionName, String operator) {
+        return claimApproving(submissionName)
+            .flatMap(submission -> {
+                final String postName = deterministicPostName(submission.getMetadata().getName());
+                final java.util.concurrent.atomic.AtomicReference<String> snapshotRef =
+                    new java.util.concurrent.atomic.AtomicReference<>();
+                return createPost(submission, operator, postName)
+                    .flatMap(post -> createBaseSnapshot(post, submission)
+                        .doOnNext(snapshotRef::set)
+                        .flatMap(snapshotName -> linkPostToSnapshot(post, snapshotName))
+                        .thenReturn(postName))
+                    .flatMap(name -> markApproved(submission, name))
+                    .onErrorResume(error -> deleteQuietly(Post.class, postName)
+                        .then(Mono.defer(() -> snapshotRef.get() == null
+                            ? Mono.<Void>empty()
+                            : deleteQuietly(Snapshot.class, snapshotRef.get())))
+                        .then(releaseClaim(submissionName))
+                        .then(Mono.error(error instanceof IllegalArgumentException ? error
+                            : new IllegalArgumentException("创建草稿失败，已回滚："
+                                + StringUtils.defaultIfBlank(error.getMessage(), "未知错误")))));
+            })
+            .map(postName -> new AcceptResult(postName, submissionName));
+    }
+
+    /** 乐观锁抢占：只有 PENDING 能被改成 APPROVING；并发更新失败即视为已被其他操作处理。 */
+    private Mono<Submission> claimApproving(String submissionName) {
         return client.fetch(Submission.class, submissionName)
             .switchIfEmpty(Mono.error(new IllegalArgumentException("投稿不存在或已被删除")))
             .flatMap(submission -> {
@@ -62,25 +91,64 @@ public class SubmissionAcceptService {
                 if (spec == null || StringUtils.isBlank(spec.getTitle())) {
                     return Mono.error(new IllegalArgumentException("投稿数据异常，无法采纳"));
                 }
+                if (spec.getStatus() != null && "APPROVING".equals(spec.getStatus())) {
+                    return Mono.error(new IllegalArgumentException("该投稿正在被其他操作处理，请稍后刷新重试"));
+                }
                 if (!"PENDING".equals(spec.getStatus())) {
                     return Mono.error(new IllegalArgumentException(
                         "仅待处理（PENDING）的投稿可以采纳，当前状态：" + statusText(spec.getStatus())));
                 }
-                return createPost(submission, operator)
-                    .flatMap(post -> createBaseSnapshot(post, submission)
-                        // 链上后续回填与返回值要的是文章名，快照名只在此处使用。
-                        .flatMap(snapshotName -> linkPostToSnapshot(post, snapshotName)
-                            .thenReturn(post.getMetadata().getName())))
-                    .flatMap(postName -> markApproved(submission, postName))
-                    .map(postName -> new AcceptResult(postName, submissionName));
+                spec.setStatus("APPROVING");
+                return client.update(submission)
+                    .onErrorMap(error -> new IllegalArgumentException(
+                        "该投稿正在被其他操作处理，请稍后刷新重试"));
             });
     }
 
-    private Mono<Post> createPost(Submission submission, String operator) {
+    /** 确定性文章名：由投稿名派生，限制在 63 字符内且只含合法字符，重试/并发不会新建第二篇。 */
+    static String deterministicPostName(String submissionName) {
+        var cleaned = (submissionName == null ? "" : submissionName).toLowerCase(java.util.Locale.ROOT)
+            .replaceAll("[^a-z0-9-]", "-")
+            .replaceAll("-+", "-")
+            .replaceAll("^-|-$", "");
+        if (cleaned.isEmpty()) {
+            cleaned = "submission";
+        }
+        var name = "sub-" + cleaned;
+        return name.length() > 63 ? name.substring(0, 63).replaceAll("-+$", "") : name;
+    }
+
+    private <T extends run.halo.app.extension.Extension> Mono<Void> deleteQuietly(Class<T> type, String name) {
+        return client.fetch(type, name)
+            .flatMap(client::delete)
+            .onErrorResume(error -> Mono.empty())
+            .then();
+    }
+
+    /** 抢占失败后回滚：仅当状态仍是 APPROVING 时恢复为 PENDING。 */
+    private Mono<Void> releaseClaim(String submissionName) {
+        return client.fetch(Submission.class, submissionName)
+            .flatMap(submission -> {
+                var spec = submission.getSpec();
+                if (spec == null || !"APPROVING".equals(spec.getStatus())) {
+                    return Mono.empty();
+                }
+                spec.setStatus("PENDING");
+                return client.update(submission).then();
+            })
+            .onErrorResume(error -> {
+                org.slf4j.LoggerFactory.getLogger(SubmissionAcceptService.class)
+                    .warn("回滚投稿抢占状态失败: submission={} err={}", submissionName, error.toString());
+                return Mono.empty();
+            })
+            .then();
+    }
+
+    private Mono<Post> createPost(Submission submission, String operator, String postName) {
         var spec = submission.getSpec();
         var post = new Post();
         var metadata = new Metadata();
-        metadata.setName(UUID.randomUUID().toString());
+        metadata.setName(postName);
         metadata.setCreationTimestamp(Instant.now());
         metadata.setAnnotations(java.util.Map.of(
             AUTHOR_ANNO, StringUtils.defaultIfBlank(spec.getAuthor(), ""),
@@ -171,6 +239,8 @@ public class SubmissionAcceptService {
     private Mono<String> markApproved(Submission submission, String postName) {
         submission.getSpec().setStatus("APPROVED");
         submission.getSpec().setPostName(postName);
+        // 状态变更统一作废邮件快捷审核令牌：已处理投稿的旧链接不得再可用
+        ReviewTokens.clear(submission);
         return client.update(submission).thenReturn(postName);
     }
 
@@ -179,6 +249,7 @@ public class SubmissionAcceptService {
             case "APPROVED" -> "已采纳";
             case "REJECTED" -> "已驳回";
             case "DONE" -> "已处理";
+            case "APPROVING" -> "正在采纳";
             default -> status == null ? "未知" : status;
         };
     }

@@ -53,6 +53,8 @@ public class HighlightSplitCleaner {
 
     /** 冗余记录「吸收 + 删除」的最大轮次（并发写入时重新吸收）。 */
     static final int ABSORB_MAX_ATTEMPTS = 3;
+    /** 存量清理每批处理的记录数，避免一次 listAll 全量分组占满内存。 */
+    static final int CLEAN_BATCH_SIZE = 500;
 
     private final ReactiveExtensionClient client;
 
@@ -69,14 +71,10 @@ public class HighlightSplitCleaner {
         }
         return client.listAll(Highlight.class, new ListOptions(), Sort.unsorted())
             .filter(HighlightSplitCleaner::mergeable)
-            .collectMultimap(HighlightSplitCleaner::deterministicNameOf)
-            .flatMap(groups -> Flux.fromIterable(groups.entrySet())
-                .concatMap(entry -> cleanGroup(entry.getKey(), entry.getValue())
-                    .onErrorResume(error -> {
-                        log.warn("划线去重失败 key={}", entry.getKey(), error);
-                        return Mono.just(CleanupResult.zero());
-                    }))
-                .reduce(CleanupResult.zero(), CleanupResult::plus))
+            // 按批分组处理，内存只保留当前一批的 key，不把全量划线一次性 collect 进内存
+            .buffer(CLEAN_BATCH_SIZE)
+            .concatMap(this::cleanBatch)
+            .reduce(CleanupResult.zero(), CleanupResult::plus)
             .doOnSuccess(result -> {
                 if (!result.isNoop()) {
                     log.info("划线去重完成：{}", result);
@@ -84,6 +82,36 @@ public class HighlightSplitCleaner {
             })
             .doOnError(error -> log.warn("划线去重任务失败（不影响插件运行）", error))
             .doFinally(signal -> running.set(false));
+    }
+
+    private Mono<CleanupResult> cleanBatch(List<Highlight> batch) {
+        var grouped = new java.util.LinkedHashMap<String, List<Highlight>>();
+        for (var highlight : batch) {
+            grouped.computeIfAbsent(deterministicNameOf(highlight), k -> new ArrayList<>())
+                .add(highlight);
+        }
+        return Flux.fromIterable(grouped.entrySet())
+            .concatMap(entry -> {
+                var local = entry.getValue();
+                var canonicalName = entry.getKey();
+                // 单条且已是确定性命名的记录：已是终态，无需查询/写入（幂等重跑靠这里跳过）
+                if (local.size() == 1 && canonicalName.equals(nameOf(local.get(0)))) {
+                    return Mono.just(CleanupResult.zero());
+                }
+                var sample = local.get(0).getSpec();
+                // 组内记录可能跨批/被并发修改，按 postName+text 索引取全组再合并（有界）
+                return client.listAll(Highlight.class,
+                        HighlightsEndpoint.byPostAndTextQuery(sample.getPostName(), sample.getText()),
+                        Sort.unsorted())
+                    .collectList()
+                    .map(full -> full.isEmpty() ? local : full)
+                    .flatMap(full -> cleanGroup(canonicalName, full))
+                    .onErrorResume(error -> {
+                        log.warn("划线去重失败 key={}", canonicalName, error);
+                        return Mono.just(CleanupResult.zero());
+                    });
+            })
+            .reduce(CleanupResult.zero(), CleanupResult::plus);
     }
 
     private static boolean mergeable(Highlight highlight) {

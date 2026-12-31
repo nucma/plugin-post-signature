@@ -51,6 +51,12 @@ class HighlightsEndpointTest {
     private final HighlightsEndpoint endpoint =
         new HighlightsEndpoint(client, RateLimiterRegistry.ofDefaults());
 
+    @org.junit.jupiter.api.BeforeEach
+    void stubExistingPost() {
+        when(client.fetch(eq(run.halo.app.core.extension.content.Post.class), anyString()))
+            .thenReturn(Mono.just(new run.halo.app.core.extension.content.Post()));
+    }
+
     /* ---------- L1：find-or-create 幂等 ---------- */
 
     @Test
@@ -285,7 +291,10 @@ class HighlightsEndpointTest {
 
         assertThat(response).isNotNull();
         assertThat(response.statusCode().value()).isEqualTo(200);
-        verify(client, times(1)).create(any(Highlight.class));
+        var captor = org.mockito.ArgumentCaptor.forClass(Highlight.class);
+        verify(client, times(1)).create(captor.capture());
+        assertThat(captor.getValue().getSpec().getStart()).isEqualTo(1);
+        assertThat(captor.getValue().getSpec().getEnd()).isEqualTo(3);
     }
 
     /* ---------- 测试夹具 ---------- */
@@ -296,7 +305,7 @@ class HighlightsEndpointTest {
         req.text = text;
         req.sign = sign;
         req.start = 1;
-        req.end = 5;
+        req.end = 1 + text.length();
         return serverRequestOf(req, HighlightsEndpoint.SubmitRequest.class);
     }
 

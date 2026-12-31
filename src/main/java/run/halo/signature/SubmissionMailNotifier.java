@@ -49,17 +49,20 @@ import run.halo.app.plugin.ReactiveSettingFetcher;
 @RequiredArgsConstructor
 public class SubmissionMailNotifier {
 
-    /** 收稿邮箱缺省值；后台「投稿」设置可覆盖。 */
-    static final String DEFAULT_RECEIVE_EMAIL = "support@nucma.cn";
+    /** 未配置收稿邮箱时留空，绝不向写死的第三方邮箱外发投稿全文。 */
+    static final String DEFAULT_RECEIVE_EMAIL = "";
 
-    /** 管理员抄送邮箱缺省值；后台「投稿」设置可覆盖。 */
-    static final String DEFAULT_ADMIN_EMAIL = "admin@nucma.cn";
+    /** 未配置管理员抄送邮箱时留空。 */
+    static final String DEFAULT_ADMIN_EMAIL = "";
 
     /** ReasonType 名称，与 extensions/notification.yaml 里声明的保持一致。 */
     static final String SUBMISSION_REASON = "submission-new";
 
     /** 投稿回执 ReasonType（发给投稿人本人，告知「已收到」）。 */
     static final String SUBMISSION_RECEIVED_REASON = "submission-received";
+
+    /** 在线投稿邮箱验证码 ReasonType。 */
+    static final String SUBMISSION_VERIFY_CODE_REASON = "submission-verify-code";
 
     /** 驳回通知 ReasonType 名称。 */
     static final String SUBMISSION_REJECTED_REASON = "submission-rejected";
@@ -114,11 +117,19 @@ public class SubmissionMailNotifier {
 
     private Mono<SubmissionConfig> config() {
         return settingFetcher.fetch("submission", SubmissionConfig.class)
-            // 配置读不到就按默认值走，但必须留痕：Halo 的 ConfigMap 值必须是 JSON，
-            // 写成 YAML 会解析失败并被静默吞掉，表现为「后台改了设置没反应」。
-            .doOnError(error -> log.warn("读取投稿设置失败，本次按默认值处理: {}", error.toString()))
-            .defaultIfEmpty(defaults())
-            .onErrorReturn(defaults());
+            // 读不到/损坏时按 fail-closed 处理：关闭公开投稿，绝不让 ConfigMap 故障把
+            // 站长已关闭的 submitByWeb 重新放开。
+            .doOnError(error -> log.warn("读取投稿设置失败，按 fail-closed（关闭公开投稿）处理: {}", error.toString()))
+            .map(cfg -> cfg == null ? failClosed() : cfg)
+            .defaultIfEmpty(failClosed())
+            .onErrorResume(error -> Mono.just(failClosed()));
+    }
+
+    /** 配置不可读时的安全兜底：公开投稿关闭、快捷审核关闭，其它字段沿用默认。 */
+    private static SubmissionConfig failClosed() {
+        var cfg = defaults();
+        cfg.setSubmitByWeb(false);
+        return cfg;
     }
 
     /**
@@ -145,25 +156,33 @@ public class SubmissionMailNotifier {
 
     /**
      * 收稿收件人：收稿邮箱 + 管理员抄送，去重后返回。
-     *
-     * <p>两个字段都留空（旧版本升级上来、ConfigMap 里没有 adminEmail）时各自回退默认邮箱，
-     * 保证收稿邮箱与管理员一定有人收到——宁可多发一封，也不要不发。</p>
+     * 未配置或配置读取失败时返回空列表（fail-closed），不向任何写死的第三方邮箱外发。
      */
     Mono<List<String>> staffEmails() {
         return config().map(cfg -> {
-            var receive = parseEmails(cfg.getReceiveEmail());
-            if (receive.isEmpty()) {
-                receive = List.of(DEFAULT_RECEIVE_EMAIL);
-            }
-            var admin = parseEmails(cfg.getAdminEmail());
-            if (admin.isEmpty()) {
-                admin = List.of(DEFAULT_ADMIN_EMAIL);
-            }
             var emails = new ArrayList<String>();
-            emails.addAll(receive);
-            emails.addAll(admin);
+            emails.addAll(parseEmails(cfg.getReceiveEmail()));
+            emails.addAll(parseEmails(cfg.getAdminEmail()));
             return emails.stream().distinct().toList();
         });
+    }
+
+    /** 向投稿人邮箱发送 6 位验证码（仅用于在线投稿验证）。 */
+    public Mono<Void> sendVerifyCode(String email, String code) {
+        if (!isEmail(email)) {
+            return Mono.empty();
+        }
+        var subject = Reason.Subject.builder()
+            .apiVersion("notification.halo.run/v1alpha1")
+            .kind("Reason")
+            .name(SUBMISSION_VERIFY_CODE_REASON)
+            .build();
+        return subscribe(email, SUBMISSION_VERIFY_CODE_REASON)
+            .then(notificationReasonEmitter.emit(SUBMISSION_VERIFY_CODE_REASON, builder -> builder
+                .author(UserIdentity.anonymousWithEmail(email))
+                .subject(subject)
+                .attributes(Map.of("code", code, RECEIPT_EMAIL_ATTR, email))))
+            .then();
     }
 
     /** 是否给投稿人发通知（后台可关）。 */

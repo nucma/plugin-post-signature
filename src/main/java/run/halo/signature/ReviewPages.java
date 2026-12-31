@@ -54,13 +54,11 @@ final class ReviewPages {
      * @param hint 邮件里点进来时带的动作提示（只影响按钮视觉强调，不决定结果）
      */
     static String confirm(Submission submission, boolean pending, Action hint,
-        String consoleUrl, String notice) {
+        String consoleUrl, String notice, String token) {
         var spec = submission.getSpec();
         var title = spec == null ? "" : nullToEmpty(spec.getTitle());
         var status = spec == null ? "" : nullToEmpty(spec.getStatus());
         var name = submission.getMetadata().getName();
-        var token = submission.getMetadata().getAnnotations()
-            .getOrDefault(ReviewTokens.ANNO_TOKEN, "");
 
         var body = new StringBuilder();
         if (StringUtils.isNotBlank(notice)) {
