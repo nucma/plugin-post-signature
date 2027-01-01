@@ -436,7 +436,10 @@ public class SubmissionMcpToolProvider implements McpToolProvider {
                             + "MailConnectException.")
                     : McpToolResult.error("MAIL_DELIVERY_FAILED",
                         "Test mail could not be dispatched to " + recipient
-                            + ". Check the mail notifier configuration and plugin logs.")));
+                            + ". Check the mail notifier configuration and plugin logs.")))
+            .switchIfEmpty(Mono.just(McpToolResult.error("MAIL_NOT_CONFIGURED",
+                "No recipient is configured. Fill in 收稿邮箱 (receiveEmail) or 管理员抄送邮箱 "
+                    + "(adminEmail) in the plugin settings before sending a test mail.")));
     }
 
     // ---------- 参数与 schema 工具 ----------

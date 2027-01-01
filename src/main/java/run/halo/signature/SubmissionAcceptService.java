@@ -64,20 +64,37 @@ public class SubmissionAcceptService {
                 final String postName = deterministicPostName(submission.getMetadata().getName());
                 final java.util.concurrent.atomic.AtomicReference<String> snapshotRef =
                     new java.util.concurrent.atomic.AtomicReference<>();
-                return createPost(submission, operator, postName)
-                    .flatMap(post -> createBaseSnapshot(post, submission)
-                        .doOnNext(snapshotRef::set)
-                        .flatMap(snapshotName -> linkPostToSnapshot(post, snapshotName))
-                        .thenReturn(postName))
-                    .flatMap(name -> markApproved(submission, name))
-                    .onErrorResume(error -> deleteQuietly(Post.class, postName)
-                        .then(Mono.defer(() -> snapshotRef.get() == null
-                            ? Mono.<Void>empty()
-                            : deleteQuietly(Snapshot.class, snapshotRef.get())))
-                        .then(releaseClaim(submissionName))
-                        .then(Mono.error(error instanceof IllegalArgumentException ? error
-                            : new IllegalArgumentException("创建草稿失败，已回滚："
-                                + StringUtils.defaultIfBlank(error.getMessage(), "未知错误")))));
+                final java.util.concurrent.atomic.AtomicBoolean postCreated =
+                    new java.util.concurrent.atomic.AtomicBoolean(false);
+                // 撞名检测：deterministicPostName 是确定性的，若同名文章已存在（上次采纳的草稿、
+                // 甚至已发布文章），直接报错终止，绝不能走 create 失败后的回滚把原文章删掉。
+                return client.fetch(Post.class, postName)
+                    .flatMap(existing -> Mono.<String>error(new IllegalArgumentException(
+                        "已存在同名文章（" + postName + "），本次采纳已取消，不会覆盖或删除原文章；"
+                            + "请先在后台处理该文章后重试")))
+                    .switchIfEmpty(Mono.defer(() -> createPost(submission, operator, postName)
+                        .doOnNext(created -> postCreated.set(true))
+                        .flatMap(post -> createBaseSnapshot(post, submission)
+                            .doOnNext(snapshotRef::set)
+                            .flatMap(snapshotName -> linkPostToSnapshot(post, snapshotName))
+                            .thenReturn(postName))
+                        .flatMap(name -> markApproved(submission, name))))
+                    .onErrorResume(error -> {
+                        // 回滚只删本次调用新建的 Post/Snapshot，已存在的文章绝不触碰。
+                        var rollback = Mono.<Void>empty();
+                        if (postCreated.get()) {
+                            rollback = rollback.then(deleteQuietly(Post.class, postName));
+                        }
+                        var createdSnapshot = snapshotRef.get();
+                        if (createdSnapshot != null) {
+                            rollback = rollback.then(deleteQuietly(Snapshot.class, createdSnapshot));
+                        }
+                        return rollback
+                            .then(releaseClaim(submissionName))
+                            .then(Mono.error(error instanceof IllegalArgumentException ? error
+                                : new IllegalArgumentException("创建草稿失败，已回滚："
+                                    + StringUtils.defaultIfBlank(error.getMessage(), "未知错误"))));
+                    });
             })
             .map(postName -> new AcceptResult(postName, submissionName));
     }
