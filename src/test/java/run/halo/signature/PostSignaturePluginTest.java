@@ -30,9 +30,7 @@ class PostSignaturePluginTest {
         var cleaner = mock(HighlightSplitCleaner.class);
         var notifier = mock(SubmissionMailNotifier.class);
         when(cleaner.runOnce()).thenReturn(Mono.just(HighlightSplitCleaner.CleanupResult.zero()));
-        when(notifier.migrateLegacyDefaultEmails()).thenReturn(Mono.empty());
-        when(notifier.cleanupLegacyReviewTokens()).thenReturn(Mono.empty());
-        when(notifier.cleanupStaleSubscriptions()).thenReturn(Mono.empty());
+        when(notifier.runStartupMaintenance()).thenReturn(Mono.empty());
 
         var captured = new ArrayList<ValueIndexSpec<Highlight, ?>>();
         org.mockito.Mockito.doAnswer(invocation -> {
@@ -56,6 +54,10 @@ class PostSignaturePluginTest {
             cleaner, notifier);
         plugin.start();
         plugin.stop();
+
+        // HALO-313：同 bean 停启必须复位 cleaner/notifier 的 stopped 闩锁并重新派发任务
+        org.mockito.Mockito.verify(cleaner).start();
+        org.mockito.Mockito.verify(notifier).start();
 
         var names = captured.stream().map(ValueIndexSpec::getName).toList();
         assertThat(names).contains("spec.postName", "spec.text", "spec.start");

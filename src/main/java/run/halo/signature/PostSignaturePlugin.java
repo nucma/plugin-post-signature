@@ -76,6 +76,9 @@ public class PostSignaturePlugin extends BasePlugin {
                 .indexFunc(submission -> submission.getSpec() == null
                     ? null : trimToNull(submission.getSpec().getContact())));
         });
+        // 复位 stopped 并换新代次，使同 bean 停启后划线清理与启动维护均能再跑一轮（HALO-099/270/271/313）
+        highlightSplitCleaner.start();
+        mailNotifier.start();
         // 旧版随机 name 造成的划线分裂数据：启动后异步清理一次，幂等，不阻塞插件启动。
         var previous = cleanupTask;
         if (previous != null && !previous.isDisposed()) {
@@ -90,11 +93,7 @@ public class PostSignaturePlugin extends BasePlugin {
         if (previousMaintenance != null && !previousMaintenance.isDisposed()) {
             previousMaintenance.dispose();
         }
-        maintenanceTask = reactor.core.publisher.Mono.whenDelayError(
-                mailNotifier.migrateLegacyDefaultEmails(),
-                mailNotifier.cleanupLegacyReviewTokens(),
-                mailNotifier.cleanupStaleSubscriptions())
-            .subscribeOn(Schedulers.boundedElastic())
+        maintenanceTask = mailNotifier.runStartupMaintenance()
             .subscribe(null, error -> log.warn("启动维护任务失败（不影响插件运行）", error));
     }
 

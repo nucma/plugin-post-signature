@@ -35,7 +35,7 @@ Halo 的「作者」字段（`spec.owner`）只能选注册用户。想让每篇
 | `idea` | 想法 / 选题 |
 | `link` / `resource` | 链接 / 资源推荐，必须带 `http(s)://` 链接 |
 
-通知链路要点：先 `subscribe` 再 `emit`（Halo 通知中心按订阅关系投递，只 emit 会被丢弃），收件人用内部属性 `props.receiptEmail` 匹配；投递为 fire-and-forget + 10 秒超时，SMTP 抖动不影响入库。收稿邮箱在「投稿」设置组里配，缺省 `support@nucma.cn`。
+通知链路要点：先 `subscribe` 再 `emit`（Halo 通知中心按订阅关系投递，只 emit 会被丢弃），收件人用内部属性 `props.receiptEmail` 匹配；投递为 fire-and-forget + 10 秒超时，SMTP 抖动不影响入库。收稿邮箱在「投稿」设置组里配；历史硬编码默认值 `support@nucma.cn` / `admin@nucma.cn` 已剔除并一次性迁移，未配置时 fail-closed 不外发。
 
 ### 邮件免登录审核（0.0.9，默认关闭）
 
@@ -96,12 +96,12 @@ Halo 的「作者」字段（`spec.owner`）只能选注册用户。想让每篇
 - 控制台扩展：`ui/src/index.ts` 注册 `post:list-item:operation:create`，给文章列表每行加「设置署名」操作项；
   `ui/src/components/BylineDialog.vue` 是弹窗（输入框 `#byline-input`），保存时写注解、留空则删注解。
   依赖 `@halo-dev/api-client` 的 `coreApiClient` 与 `@halo-dev/ui-shared` 的 `OperationItem`。
-- `ui/rsbuild.config.mjs` 打包产物进 `src/main/resources/console/`：`main.*.js` / `style.*.css` / `ui-plugin.json`。
+- `ui/rsbuild.config.mjs` 打包产物进 `src/main/resources/ui/`：`main.*.js` / `style.*.css` / `ui-plugin.json`（Halo 2.27+ 推荐目录，排除旧 `console/**`）。
 
 ## 开发
 
 ```bash
-cd ui && pnpm install && pnpm build     # 控制台前端，产物进 src/main/resources/console
+cd ui && pnpm install && pnpm build     # 控制台前端，产物进 src/main/resources/ui
 ./gradlew build -x test --no-daemon     # 打包 jar：build/libs/plugin-post-signature-<version>.jar
 ```
 
@@ -123,6 +123,6 @@ cd ui && pnpm install && pnpm build     # 控制台前端，产物进 src/main/r
 
 ## 版本
 
-`0.MINOR.PATCH`，tag 与版本号一致、不加 `v`。当前 `0.0.23`（Halo `>=2.27.0`；`@halo-dev/ui-plugin-bundler-kit` 仅对简单 `>=x.y.z` 生成 ESM `ui-plugin.json`，故暂不加版本上界）。
+`0.MINOR.PATCH`，tag 与版本号一致、不加 `v`。当前 `0.0.24`（Halo `>=2.27.0`；`@halo-dev/ui-plugin-bundler-kit` 仅对简单 `>=x.y.z` 生成 ESM `ui-plugin.json`，故暂不加版本上界）。
 
 **兼容说明**：`0.0.22` 起审核令牌改为哈希存储，旧版明文审核链接失效，需重新发送审核邮件；划线列表不传 `page/size` 时保持旧数组响应，传分页参数时返回 `{items,total,page,size,hasMore}` 并附 `X-Highlight-Total` / `X-Highlight-HasMore` 响应头。

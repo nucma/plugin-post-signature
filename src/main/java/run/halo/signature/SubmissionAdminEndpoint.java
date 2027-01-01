@@ -106,7 +106,15 @@ public class SubmissionAdminEndpoint implements CustomEndpoint {
                         if (spec == null) {
                             return Mono.error(new IllegalArgumentException("投稿数据异常"));
                         }
-                        if (!"PENDING".equals(spec.getStatus())) {
+                        // reject 口径（HALO-163）：租约内的 APPROVING 一律拒绝，防止绕过采纳锁；
+                        // 租约过期的 APPROVING 允许驳回并清除残留租约注解。
+                        if ("APPROVING".equals(spec.getStatus())) {
+                            if (!SubmissionAcceptService.isApprovingLeaseExpired(submission)) {
+                                return Mono.error(new IllegalArgumentException(
+                                    "该投稿正在被采纳处理中，请稍后再试"));
+                            }
+                            SubmissionAcceptService.clearApprovingLease(submission);
+                        } else if (!"PENDING".equals(spec.getStatus())) {
                             return Mono.error(new IllegalArgumentException(
                                 "仅待处理（PENDING）的投稿可以驳回，当前状态："
                                     + (spec.getStatus() == null ? "未知" : spec.getStatus())));
@@ -177,10 +185,13 @@ public class SubmissionAdminEndpoint implements CustomEndpoint {
                 if (spec == null) {
                     return Mono.error(new IllegalArgumentException("投稿数据异常"));
                 }
-                if ("APPROVING".equals(spec.getStatus())
-                    && !SubmissionAcceptService.isApprovingLeaseExpired(submission)) {
-                    return Mono.error(new IllegalArgumentException(
-                        "该投稿正在被采纳处理中，请稍后再试"));
+                if ("APPROVING".equals(spec.getStatus())) {
+                    if (!SubmissionAcceptService.isApprovingLeaseExpired(submission)) {
+                        return Mono.error(new IllegalArgumentException(
+                            "该投稿正在被采纳处理中，请稍后再试"));
+                    }
+                    // 过期放行后清除租约注解，避免残留 claim 影响后续操作（HALO-163）
+                    SubmissionAcceptService.clearApprovingLease(submission);
                 }
                 if ("REJECTED".equals(spec.getStatus())) {
                     return Mono.error(new IllegalArgumentException(
@@ -220,10 +231,12 @@ public class SubmissionAdminEndpoint implements CustomEndpoint {
                 if (spec == null) {
                     return Mono.error(new IllegalArgumentException("投稿数据异常"));
                 }
-                if ("APPROVING".equals(spec.getStatus())
-                    && !SubmissionAcceptService.isApprovingLeaseExpired(submission)) {
-                    return Mono.error(new IllegalArgumentException(
-                        "该投稿正在被采纳处理中，请稍后再试"));
+                if ("APPROVING".equals(spec.getStatus())) {
+                    if (!SubmissionAcceptService.isApprovingLeaseExpired(submission)) {
+                        return Mono.error(new IllegalArgumentException(
+                            "该投稿正在被采纳处理中，请稍后再试"));
+                    }
+                    SubmissionAcceptService.clearApprovingLease(submission);
                 }
                 spec.setStatus("PENDING");
                 // 恢复待处理时旧审核令牌作废：必须重新发信签发新令牌才能再用邮件审核
@@ -257,11 +270,21 @@ public class SubmissionAdminEndpoint implements CustomEndpoint {
                     return Mono.error(new IllegalArgumentException(
                         "仅待处理（PENDING）的投稿可以重发审核邮件"));
                 }
-                return mailNotifier.resendNewNotification(submission)
-                    .flatMap(dispatched -> dispatched
-                        ? Mono.just(name)
-                        : Mono.<String>error(new IllegalArgumentException(
-                            "未配置收稿邮箱 / 管理员抄送邮箱，无法发送审核邮件")));
+                // 失败原因分开返回：开关关闭 / 未配置邮箱 / 派发失败不混为一谈（HALO-168/307）
+                return mailNotifier.submissionConfig()
+                    .flatMap(cfg -> cfg != null && cfg.isMailQuickReview()
+                        ? Mono.<Void>empty()
+                        : Mono.error(new IllegalArgumentException(
+                            "邮件快捷审核开关已关闭，本次未签发新的审核链接，请到后台直接处理")))
+                    .then(mailNotifier.staffEmails())
+                    .flatMap(emails -> emails.isEmpty()
+                        ? Mono.<String>error(new IllegalArgumentException(
+                            "未配置收稿邮箱 / 管理员抄送邮箱，无法发送审核邮件"))
+                        : mailNotifier.resendNewNotification(submission)
+                            .flatMap(dispatched -> dispatched
+                                ? Mono.just(name)
+                                : Mono.<String>error(new IllegalArgumentException(
+                                    "审核邮件派发失败，请检查通知器配置并查看插件日志"))));
             })
             .flatMap(ignored -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(new java.util.LinkedHashMap<String, Object>(

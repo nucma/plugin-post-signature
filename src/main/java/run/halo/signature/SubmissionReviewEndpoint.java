@@ -118,27 +118,28 @@ public class SubmissionReviewEndpoint implements CustomEndpoint {
         var token = request.queryParam("token").orElse("");
         var hint = ReviewPages.Action.of(request.queryParam("action").orElse(null));
         return load(name)
-            .flatMap(submission -> {
-                var status = statusOf(submission);
-                var verdict = ReviewTokens.verify(submission, token, Instant.now(),
-                    mailNotifier.quickReviewEpoch());
-                if (verdict != ReviewTokens.Verdict.OK) {
-                    if (!"PENDING".equals(status)) {
-                        // 令牌已随处理被消费掉，但这篇确实处理过了：管理员点旧邮件里的
-                        // 按钮时，要看到「已经处理过了」而不是「链接不可用」。
-                        // 这条分支不渲染任何稿件内容——没有有效令牌的人只能知道状态。
-                        return render(200, ReviewPages.result(true, "这篇投稿已经处理过了",
-                            "当前状态是「" + ReviewPages.statusText(status)
-                                + "」，不需要再审核。", consoleLink()));
+            .flatMap(submission -> mailNotifier.currentQuickReviewEpoch()
+                .map(epoch -> ReviewTokens.verify(submission, token, Instant.now(), epoch))
+                .defaultIfEmpty(ReviewTokens.Verdict.EXPIRED)
+                .flatMap(verdict -> {
+                    var status = statusOf(submission);
+                    if (verdict != ReviewTokens.Verdict.OK) {
+                        if (!"PENDING".equals(status)) {
+                            // 令牌已随处理被消费掉，但这篇确实处理过了：管理员点旧邮件里的
+                            // 按钮时，要看到「已经处理过了」而不是「链接不可用」。
+                            // 这条分支不渲染任何稿件内容——没有有效令牌的人只能知道状态。
+                            return render(200, ReviewPages.result(true, "这篇投稿已经处理过了",
+                                "当前状态是「" + ReviewPages.statusText(status)
+                                    + "」，不需要再审核。", consoleLink()));
+                        }
+                        return render(410, ReviewPages.result(false, "链接不可用",
+                            verdictText(verdict), consoleLink()));
                     }
-                    return render(410, ReviewPages.result(false, "链接不可用",
-                        verdictText(verdict), consoleLink()));
-                }
-                var pending = "PENDING".equals(status);
-                var html = ReviewPages.confirm(submission, pending, hint, consoleLink(),
-                    pending ? null : "这篇稿件已经处理过了，下面的信息仅供核对。", token.trim());
-                return render(200, html);
-            })
+                    var pending = "PENDING".equals(status);
+                    var html = ReviewPages.confirm(submission, pending, hint, consoleLink(),
+                        pending ? null : "这篇稿件已经处理过了，下面的信息仅供核对。", token.trim());
+                    return render(200, html);
+                }))
             .onErrorResume(SubmissionMissingException.class,
                 error -> render(404, ReviewPages.result(false, "投稿不存在",
                     "这篇投稿可能已被删除。", consoleLink())));
@@ -168,26 +169,27 @@ public class SubmissionReviewEndpoint implements CustomEndpoint {
                 var name = firstValue(form, "name");
                 var token = firstValue(form, "token");
                 return load(name)
-                    .flatMap(submission -> {
-                        var status = statusOf(submission);
-                        var verdict = ReviewTokens.verify(submission, token, Instant.now(),
-                    mailNotifier.quickReviewEpoch());
-                        if (verdict != ReviewTokens.Verdict.OK) {
+                    .flatMap(submission -> mailNotifier.currentQuickReviewEpoch()
+                        .map(epoch -> ReviewTokens.verify(submission, token, Instant.now(), epoch))
+                        .defaultIfEmpty(ReviewTokens.Verdict.EXPIRED)
+                        .flatMap(verdict -> {
+                            var status = statusOf(submission);
+                            if (verdict != ReviewTokens.Verdict.OK) {
+                                if (!"PENDING".equals(status)) {
+                                    return alreadyProcessed(status);
+                                }
+                                return render(410, ReviewPages.result(false, "链接不可用",
+                                    verdictText(verdict), consoleLink()));
+                            }
                             if (!"PENDING".equals(status)) {
+                                // 状态才是真正的一次性闸门：即便令牌没被清掉（清注解那一步失败），
+                                // 已处理的稿件也不会被重复采纳或驳回。
                                 return alreadyProcessed(status);
                             }
-                            return render(410, ReviewPages.result(false, "链接不可用",
-                                verdictText(verdict), consoleLink()));
-                        }
-                        if (!"PENDING".equals(status)) {
-                            // 状态才是真正的一次性闸门：即便令牌没被清掉（清注解那一步失败），
-                            // 已处理的稿件也不会被重复采纳或驳回。
-                            return alreadyProcessed(status);
-                        }
-                        return action == ReviewPages.Action.ACCEPT
-                            ? doAccept(submission, ip)
-                            : doReject(submission, reason, ip);
-                    })
+                            return action == ReviewPages.Action.ACCEPT
+                                ? doAccept(submission, ip)
+                                : doReject(submission, reason, ip);
+                        }))
                     .onErrorResume(SubmissionMissingException.class,
                         error -> render(404, ReviewPages.result(false, "投稿不存在",
                             "这篇投稿可能已被删除。", consoleLink())));

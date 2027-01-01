@@ -10,6 +10,9 @@ interface CurrentUserResponse {
 }
 
 let cached: Promise<Set<string> | null> | null = null;
+// 共享单例响应式状态：列表与详情弹窗的权限横幅始终保持同步（HALO-231）
+const sharedPermissions = ref<Set<string> | null>(null);
+const sharedError = ref(false);
 
 function loadPermissions(): Promise<Set<string> | null> {
   if (!cached) {
@@ -17,8 +20,8 @@ function loadPermissions(): Promise<Set<string> | null> {
       .get<CurrentUserResponse>("/apis/api.console.halo.run/v1alpha1/users/-")
       .then(({ data }) => {
         const roles = data?.roles;
-        if (!roles) {
-          // roles 缺失不缓存空结果，保证重试能重新拉取（HALO-231）
+        // roles 缺失或返回空数组都视为未就绪，不缓存空集，保证重试能重新拉取（HALO-231）
+        if (!roles || roles.length === 0) {
           cached = null;
           return null;
         }
@@ -58,27 +61,24 @@ export function useUiPermissions(): {
   can: (permission: string) => boolean;
   reload: () => void;
 } {
-  const permissions = ref<Set<string> | null>(null);
-  const error = ref(false);
-
   function load() {
-    error.value = false;
+    sharedError.value = false;
     loadPermissions().then((granted) => {
       if (granted === null) {
-        error.value = true;
+        sharedError.value = true;
       }
-      permissions.value = granted;
+      sharedPermissions.value = granted;
     });
   }
 
   onMounted(load);
 
   function can(permission: string) {
-    if (!permissions.value) {
+    if (!sharedPermissions.value) {
       return false;
     }
-    return permissions.value.has("*") || permissions.value.has(permission);
+    return sharedPermissions.value.has("*") || sharedPermissions.value.has(permission);
   }
 
-  return { permissions, error, can, reload: load };
+  return { permissions: sharedPermissions, error: sharedError, can, reload: load };
 }

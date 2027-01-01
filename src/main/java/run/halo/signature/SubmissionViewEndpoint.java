@@ -51,6 +51,10 @@ public class SubmissionViewEndpoint implements CustomEndpoint {
     /** 与 roleTemplate.yaml、SubmissionMcpToolProvider 保持一致的权限角色名。 */
     static final String VIEW_ROLE = "role-template-signature-submission-view";
     static final String MANAGE_ROLE = "role-template-signature-submission-manage";
+    /** Halo 2.27 超级管理员角色名（AuthorityUtils.SUPER_ROLE_NAME），显式列出防锁出（HALO-091/255/265/306）。 */
+    static final String SUPER_ROLE = "super-role";
+    /** Halo 内置 admin 角色名，配合 roleTemplate 的 aggregate-to-admin 标签。 */
+    static final String ADMIN_ROLE = "admin";
 
     private final ReactiveExtensionClient client;
     private final SubmissionMailNotifier mailNotifier;
@@ -81,8 +85,11 @@ public class SubmissionViewEndpoint implements CustomEndpoint {
      * 核心通配 get/list 对匿名放行，不能只依赖 RBAC，必须在这里校验查看/管理角色。
      */
     private Mono<Boolean> hasViewAccess() {
+        // DefaultRoleService.contains 会对 super-role 直接返回 true，并展开角色依赖与
+        // aggregateToRoles 聚合；这里仍显式列出 super-role/admin，避免不同版本口径漂移（HALO-306）。
         return currentRoles()
-            .flatMap(roles -> roleService.contains(roles, Set.of(VIEW_ROLE, MANAGE_ROLE)))
+            .flatMap(roles -> roleService.contains(roles,
+                Set.of(VIEW_ROLE, MANAGE_ROLE, SUPER_ROLE, ADMIN_ROLE)))
             .defaultIfEmpty(false)
             .onErrorReturn(false);
     }
@@ -90,7 +97,8 @@ public class SubmissionViewEndpoint implements CustomEndpoint {
     /** 投稿管理角色可看完整联系方式（HALO-265）；查看角色只能看打码视图。 */
     private Mono<Boolean> canManage() {
         return currentRoles()
-            .flatMap(roles -> roleService.contains(roles, Set.of(MANAGE_ROLE)))
+            .flatMap(roles -> roleService.contains(roles,
+                Set.of(MANAGE_ROLE, SUPER_ROLE, ADMIN_ROLE)))
             .defaultIfEmpty(false)
             .onErrorReturn(false);
     }
@@ -99,8 +107,13 @@ public class SubmissionViewEndpoint implements CustomEndpoint {
         return ReactiveSecurityContextHolder.getContext()
             .map(SecurityContext::getAuthentication)
             .filter(Authentication::isAuthenticated)
+            // Spring Security 匿名令牌的 isAuthenticated() 为 true，必须单独挡掉（HALO-255）
+            .filter(auth -> !(auth instanceof org.springframework.security.authentication
+                .AnonymousAuthenticationToken))
             .map(Authentication::getName)
             .filter(StringUtils::isNotBlank)
+            .filter(name -> !"anonymousUser".equalsIgnoreCase(name)
+                && !"anonymous".equalsIgnoreCase(name))
             .flatMap(username -> roleService.getRolesByUsername(username)
                 .collect(Collectors.toSet()));
     }

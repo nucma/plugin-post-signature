@@ -40,6 +40,10 @@ public final class ClientIpUtils {
         if (peer == null) {
             peer = request.remoteAddress().orElse(null);
         }
+        if (peer == null) {
+            // 无对端地址（测试替身或异常请求）按 unknown 处理，绝不 NPE 或信任 XFF
+            return "unknown";
+        }
         return resolve(peer, request.headers()::firstHeader);
     }
 
