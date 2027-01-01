@@ -190,9 +190,11 @@ public class SubmissionMailNotifier {
         return config().map(SubmissionConfig::isNotifySubmitter);
     }
 
-    /** 收稿邮箱（首个，兼容旧调用）。 */
+    /** 收稿邮箱（首个，兼容旧调用）；未配置时返回空流，调用方需自行兜底。 */
     Mono<String> receiveEmail() {
-        return staffEmails().map(list -> list.get(0));
+        return staffEmails()
+            .filter(list -> !list.isEmpty())
+            .map(list -> list.get(0));
     }
 
     /**
@@ -259,13 +261,14 @@ public class SubmissionMailNotifier {
      * <p>返回值语义是「已交给通知链」（订阅 + emit 走完），<strong>不是「已送达」</strong>——
      * 真正的投递由站点邮件通知器异步完成，SMTP 连不上时这里依然返回 true，需查日志确认。</p>
      *
-     * @return true=已派发（订阅 + emit 完成），false=派发失败（已记日志）
+     * @return true=已派发（订阅 + emit 完成），false=未配置收件人或派发失败（已记日志）
      */
     public Mono<Boolean> sendTestMail() {
-        return Mono.defer(() -> publishNew(testSubmission()))
+        return Mono.defer(() -> staffEmails()
+                .flatMap(emails -> emails.isEmpty() ? Mono.just(false)
+                    : publishNew(testSubmission()).thenReturn(true)))
             .subscribeOn(Schedulers.boundedElastic())
             .timeout(NOTIFY_TIMEOUT)
-            .thenReturn(true)
             .onErrorResume(error -> {
                 log.warn("测试邮件派发失败: {}", error.toString());
                 return Mono.just(false);

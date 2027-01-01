@@ -229,8 +229,10 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
             .map(SubmissionPublicEndpoint::toView)
             .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(view))
-            .transformDeferred(RateLimiterOperator.of(limiter))
             .transformDeferred(RateLimiterOperator.of(globalLimiter))
+            /* 顺序不能反：外层先执行，IP 限流必须先于全站限流扣配额——
+               否则单个 IP 每次被 IP 限流拒绝前也会先消耗一个全站配额，60 次请求就能把全站打满。 */
+            .transformDeferred(RateLimiterOperator.of(limiter))
             .onErrorResume(WebSubmissionClosedException.class, e -> ServerResponse.status(403)
                 .contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(new ErrorResponse(e.getMessage())))

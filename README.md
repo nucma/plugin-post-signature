@@ -123,4 +123,4 @@ cd ui && pnpm install && pnpm build     # 控制台前端，产物进 src/main/r
 
 ## 版本
 
-`0.MINOR.PATCH`，tag 与版本号一致、不加 `v`。当前 `0.0.9`。
+`0.MINOR.PATCH`，tag 与版本号一致、不加 `v`。当前 `0.0.20`。
