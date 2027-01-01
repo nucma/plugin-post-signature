@@ -12,11 +12,13 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 import org.apache.commons.lang3.StringUtils;
+import org.springframework.core.codec.DecodingException;
 import org.springframework.data.domain.Sort;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
@@ -77,10 +79,16 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
     /** 邮箱验证码：10 分钟有效，同邮箱 60 秒冷却。 */
     private static final long CODE_TTL_MS = Duration.ofMinutes(10).toMillis();
     private static final long CODE_RESEND_COOLDOWN_MS = Duration.ofSeconds(60).toMillis();
+    /** 单个验证码允许猜错的次数，超过即作废（HALO-166）。 */
+    static final int CODE_MAX_ATTEMPTS = 5;
+    /** 发送验证码邮件的超时，避免通知中心卡住请求无限挂起（HALO-165）。 */
+    private static final Duration CODE_SEND_TIMEOUT = Duration.ofSeconds(15);
+    /** 验证码表超过该规模时清理已过期条目，防止内存无限增长（HALO-165）。 */
+    private static final int CODE_PRUNE_THRESHOLD = 1000;
     private static final SecureRandom CODE_RANDOM = new SecureRandom();
     private final Map<String, CodeEntry> emailCodes = new ConcurrentHashMap<>();
 
-    private record CodeEntry(String code, long expiresAt, long issuedAt) {
+    private record CodeEntry(String code, long expiresAt, long issuedAt, int attempts) {
     }
 
     /** 按 IP 维度登记限流器名，空闲后清理，防注册表随公网访问无限增长。 */
@@ -126,14 +134,14 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
     /**
      * 投稿方式开关：{@code {"email":true,"web":true}}。
      *
-     * <p>投稿页据此显隐「邮箱投稿」卡片与在线表单。设置读不到时按两者都开启返回——
-     * 宁可多显示一张卡，也不能让投稿页因为配置异常变成空白页。</p>
+     * <p>投稿页据此显隐「邮箱投稿」卡片与在线表单。设置读取失败时两个渠道一律按关闭返回
+     * （fail-closed，HALO-107/175）：配置异常时不展示任何投稿入口，避免误导投稿人。</p>
      */
     private Mono<ServerResponse> getSubmitChannels(ServerRequest request) {
         return mailNotifier.submissionConfig()
             .map(cfg -> new SubmitChannels(cfg.isSubmitByEmail(), cfg.isSubmitByWeb()))
-            // 配置不可读时 web 按关闭返回（fail-closed）
-            .defaultIfEmpty(new SubmitChannels(true, false))
+            // 配置不可读时所有渠道关闭（fail-closed）
+            .defaultIfEmpty(new SubmitChannels(false, false))
             .flatMap(channels -> ServerResponse.ok()
                 .contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(channels));
@@ -148,36 +156,59 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
     private Mono<ServerResponse> sendVerifyCode(ServerRequest request) {
         var clientIp = clientIp(request);
         var ipLimiter = limiterFor("submission-code-ip-" + clientIp, SUBMIT_RATE_LIMITER_CONFIG);
+        var globalLimiter = rateLimiterRegistry.rateLimiter("submission-code-global",
+            GLOBAL_RATE_LIMITER_CONFIG);
+        pruneEmailCodesIfNeeded();
         return request.bodyToMono(Map.class)
             .defaultIfEmpty(Map.of())
-            .flatMap(body -> {
-                var raw = body.get("email");
-                var email = raw == null ? "" : raw.toString().trim().toLowerCase(java.util.Locale.ROOT);
-                if (email.length() > CONTACT_MAX || !EMAIL_PATTERN.matcher(email).matches()) {
-                    return Mono.error(new IllegalArgumentException("请填写正确的邮箱地址"));
-                }
-                long now = System.currentTimeMillis();
-                var existing = emailCodes.get(email);
-                if (existing != null && now - existing.issuedAt() < CODE_RESEND_COOLDOWN_MS) {
-                    return ServerResponse.status(429)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .bodyValue(new ErrorResponse("验证码已发送，请稍后再试"));
-                }
-                var code = String.format(java.util.Locale.ROOT, "%06d", CODE_RANDOM.nextInt(1_000_000));
-                emailCodes.put(email, new CodeEntry(code, now + CODE_TTL_MS, now));
-                return mailNotifier.sendVerifyCode(email, code)
-                    .flatMap(ignored -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
-                        .bodyValue(Map.of("sent", true)))
-                    .onErrorResume(error -> {
-                        emailCodes.remove(email, existing);
-                        return Mono.error(error);
-                    });
-            })
+            .flatMap(body -> ensureWebSubmissionOpenForCode()
+                .then(Mono.defer(() -> {
+                    var raw = body.get("email");
+                    var email = raw == null ? ""
+                        : raw.toString().trim().toLowerCase(Locale.ROOT);
+                    if (!SubmissionMailNotifier.isEmail(email) || email.length() > CONTACT_MAX) {
+                        return Mono.<ServerResponse>error(
+                            new IllegalArgumentException("请填写正确的邮箱地址"));
+                    }
+                    long now = System.currentTimeMillis();
+                    var existing = emailCodes.get(email);
+                    if (existing != null && now - existing.issuedAt() < CODE_RESEND_COOLDOWN_MS) {
+                        // 冷却期内不重发也返回同样的「已发送」响应：不让响应差异泄露
+                        // 「这个邮箱刚被请求过」，也不作废已发出的有效验证码（HALO-171）。
+                        return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                            .bodyValue(Map.of("sent", true));
+                    }
+                    var code = String.format(Locale.ROOT, "%06d",
+                        CODE_RANDOM.nextInt(1_000_000));
+                    var fresh = new CodeEntry(code, now + CODE_TTL_MS, now, 0);
+                    emailCodes.put(email, fresh);
+                    return mailNotifier.sendVerifyCode(email, code)
+                        .timeout(CODE_SEND_TIMEOUT)
+                        .flatMap(ignored -> ServerResponse.ok()
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .bodyValue(Map.of("sent", true)))
+                        .onErrorResume(error -> {
+                            // 只回滚本次写入的新条目（HALO-164）：并发请求可能已写入更新的码，
+                            // 按值删除不会误删别人的条目，也不存在 NPE。
+                            emailCodes.remove(email, fresh);
+                            log.warn("发送投稿验证码失败: {}", error.toString());
+                            return Mono.<ServerResponse>error(
+                                new IllegalStateException("验证码发送失败，请稍后重试"));
+                        });
+                })))
+            .transformDeferred(RateLimiterOperator.of(globalLimiter))
+            /* 顺序与 createSubmission 一致：IP 限流必须比全站限流更外层先执行。 */
             .transformDeferred(RateLimiterOperator.of(ipLimiter))
             .onErrorResume(RequestNotPermitted.class, e -> ServerResponse.status(429)
                 .contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(new ErrorResponse("验证码请求过于频繁，请稍后再试")))
+            .onErrorResume(WebSubmissionClosedException.class, e -> ServerResponse.status(403)
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorResponse(e.getMessage())))
             .onErrorResume(IllegalArgumentException.class, e -> ServerResponse.badRequest()
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorResponse(e.getMessage())))
+            .onErrorResume(IllegalStateException.class, e -> ServerResponse.status(502)
                 .contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(new ErrorResponse(e.getMessage())))
             .onErrorResume(error -> {
@@ -188,22 +219,58 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
             });
     }
 
-    /** 校验并一次性消费邮箱验证码。 */
+    /**
+     * 校验并一次性消费邮箱验证码（HALO-166/171）：
+     * 用 {@code compute} 在 ConcurrentHashMap 的分段锁内完成「比对 → 计数/作废 → 移除」，
+     * 并发同码只有一个请求能带走条目；输错累计 {@value #CODE_MAX_ATTEMPTS} 次即作废；
+     * 过期/错误统一同一句错误文案，不泄露验证码是否存在或过期。
+     */
     private void verifyEmailCode(String email, String presented) {
         if (StringUtils.isBlank(presented)) {
             throw new IllegalArgumentException("请先获取并填写邮箱验证码");
         }
-        String normalized = email.trim().toLowerCase(java.util.Locale.ROOT);
-        var entry = emailCodes.get(normalized);
-        if (entry == null || System.currentTimeMillis() > entry.expiresAt()) {
-            emailCodes.remove(normalized);
-            throw new IllegalArgumentException("验证码已过期，请重新获取");
+        String normalized = email.trim().toLowerCase(Locale.ROOT);
+        var presentedBytes = presented.trim().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        boolean[] matched = {false};
+        emailCodes.compute(normalized, (key, entry) -> {
+            long now = System.currentTimeMillis();
+            if (entry == null || now > entry.expiresAt()) {
+                return null;
+            }
+            if (!MessageDigest.isEqual(
+                entry.code().getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                presentedBytes)) {
+                int attempts = entry.attempts() + 1;
+                // 超过尝试上限直接作废（返回 null 移除条目）
+                return attempts >= CODE_MAX_ATTEMPTS ? null
+                    : new CodeEntry(entry.code(), entry.expiresAt(), entry.issuedAt(), attempts);
+            }
+            matched[0] = true;
+            // 校验通过即原子消费（返回 null 移除条目）
+            return null;
+        });
+        if (!matched[0]) {
+            throw new IllegalArgumentException("验证码无效或已过期，请重新获取");
         }
-        if (!MessageDigest.isEqual(entry.code().getBytes(java.nio.charset.StandardCharsets.UTF_8),
-            presented.trim().getBytes(java.nio.charset.StandardCharsets.UTF_8))) {
-            throw new IllegalArgumentException("邮箱验证码不正确");
+    }
+
+    /** 验证码表定期清理过期项，避免大量未验证邮箱把内存撑大（HALO-165）。 */
+    private void pruneEmailCodesIfNeeded() {
+        if (emailCodes.size() <= CODE_PRUNE_THRESHOLD) {
+            return;
         }
-        emailCodes.remove(normalized, entry);
+        long now = System.currentTimeMillis();
+        emailCodes.entrySet().removeIf(e -> now > e.getValue().expiresAt());
+    }
+
+    /** 验证码发送前的投稿开关检查：关站/配置不可读时拒绝发码（HALO-165，fail-closed）。 */
+    private Mono<Void> ensureWebSubmissionOpenForCode() {
+        return mailNotifier.submissionConfig()
+            .map(SubmissionMailNotifier.SubmissionConfig::isSubmitByWeb)
+            .defaultIfEmpty(false)
+            .flatMap(open -> Boolean.TRUE.equals(open)
+                ? Mono.<Void>empty()
+                : Mono.error(new WebSubmissionClosedException()));
     }
 
     private Mono<ServerResponse> createSubmission(ServerRequest request) {
@@ -211,7 +278,10 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
         var limiter = limiterFor("submission-ip-" + clientIp, SUBMIT_RATE_LIMITER_CONFIG);
         var globalLimiter = rateLimiterRegistry.rateLimiter("submission-global",
             GLOBAL_RATE_LIMITER_CONFIG);
+        pruneEmailCodesIfNeeded();
         return request.bodyToMono(SubmissionRequest.class)
+            // 空 body 不落空响应（否则路由层给 404/空），统一按参数错误回 400（HALO-113）
+            .switchIfEmpty(Mono.error(new IllegalArgumentException("请求内容不能为空")))
             .flatMap(this::ensureWebSubmissionOpen)
             .flatMap(this::validate)
             .flatMap(body -> {
@@ -220,6 +290,9 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
             })
             .flatMap(body -> ensureNotDuplicate(body, clientIp).thenReturn(body))
             .flatMap(body -> client.create(toEntity(body, clientIp)))
+            // 查后建竞态兜底：并发同邮箱同时通过前面检查时，落库后再查一次，
+            // 只保留名称字典序最小的一条（确定性的胜者），其余删除并报重复（HALO-112/172）
+            .flatMap(created -> resolveConcurrentDuplicate(created))
             /* 邮件通知不能挡住访客提交：subscribe+emit 走 boundedElastic，这里只发起不等结果。
                失败已在 notifier 内部吞掉记日志，投稿照常入库。 */
             .flatMap(created -> {
@@ -233,6 +306,13 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
             /* 顺序不能反：外层先执行，IP 限流必须先于全站限流扣配额——
                否则单个 IP 每次被 IP 限流拒绝前也会先消耗一个全站配额，60 次请求就能把全站打满。 */
             .transformDeferred(RateLimiterOperator.of(limiter))
+            .onErrorResume(DecodingException.class, e -> ServerResponse.badRequest()
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorResponse("请求体不是合法的 JSON")))
+            .onErrorResume(org.springframework.web.server.ServerWebInputException.class,
+                e -> ServerResponse.badRequest()
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(new ErrorResponse("请求体不是合法的 JSON")))
             .onErrorResume(WebSubmissionClosedException.class, e -> ServerResponse.status(403)
                 .contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(new ErrorResponse(e.getMessage())))
@@ -287,19 +367,45 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
      * 同一 IP 对自己邮箱的重复提交仍受邮箱验证码与限流约束。
      */
     private Mono<Void> ensureNotDuplicate(SubmissionRequest body, String clientIp) {
-        var listOptions = ListOptions.builder()
-            .andQuery(equal("spec.contact", body.contact()))
-            .andQuery(equal("spec.status", "PENDING"))
-            .build();
-        return client.listAll(Submission.class, listOptions, Sort.unsorted())
-            .filter(existing -> !clientIp.equals(existing.getSpec() == null ? "" : existing.getSpec().getIp()))
+        return pendingByContact(body.contact())
+            // 未知 IP（取不到真实来源）不参与「同 IP 不算重复」的豁免，避免所有无 IP 请求互相误伤（HALO-172）
+            .filter(existing -> {
+                var ip = existing.getSpec() == null ? null : existing.getSpec().getIp();
+                return !(clientIp != null && !clientIp.isBlank() && clientIp.equals(ip));
+            })
             .next()
             .flatMap(other -> Mono.<Void>error(
                 new IllegalArgumentException("该邮箱已提交过投稿，请等待处理或更换邮箱")));
     }
 
-    private static final java.util.regex.Pattern EMAIL_PATTERN =
-        java.util.regex.Pattern.compile("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$");
+    private reactor.core.publisher.Flux<Submission> pendingByContact(String contact) {
+        var listOptions = ListOptions.builder()
+            .andQuery(equal("spec.contact", contact))
+            .andQuery(equal("spec.status", "PENDING"))
+            .build();
+        return client.listAll(Submission.class, listOptions, Sort.unsorted());
+    }
+
+    /**
+     * 并发同邮箱投稿的落库后兜底：查后建不是原子的，并发请求可能双投。
+     * 这里重查同 contact 的 PENDING，按 metadata.name 字典序取最小者为唯一保留项，
+     * 其余由本次调用删除并报重复错误（同一邮箱最终只留一篇 PENDING）。
+     */
+    private Mono<Submission> resolveConcurrentDuplicate(Submission created) {
+        var name = created.getMetadata().getName();
+        return pendingByContact(created.getSpec().getContact())
+            .map(s -> s.getMetadata().getName())
+            .collectList()
+            .flatMap(names -> {
+                var winner = names.stream().min(String::compareTo).orElse(name);
+                if (winner.equals(name)) {
+                    return Mono.just(created);
+                }
+                return client.delete(created)
+                    .then(Mono.<Submission>error(new IllegalArgumentException(
+                        "该邮箱已提交过投稿，请等待处理或更换邮箱")));
+            });
+    }
 
     // 驳回已迁至 SubmissionAdminEndpoint（带 RBAC 校验），公开端点只保留提交动作。
 
@@ -329,12 +435,16 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
             return Mono.error(
                 new IllegalArgumentException("内容不能超过 " + CONTENT_MAX + " 字"));
         }
+        // 联系方式（邮箱）统一小写归一入参：查重与入库同口径，避免大小写绕过去重（HALO-112/172）
         var contact = StringUtils.trimToNull(body.contact());
+        if (contact != null) {
+            contact = contact.toLowerCase(Locale.ROOT);
+        }
         if (contact != null && contact.length() > CONTACT_MAX) {
             return Mono.error(new IllegalArgumentException("联系方式过长"));
         }
-        // 联系方式已改为邮箱：必填且须符合邮箱格式（后台驳回、联系都依赖它）。
-        if (contact == null || !EMAIL_PATTERN.matcher(contact).matches()) {
+        // 邮箱口径与通知器统一（SubmissionMailNotifier.isEmail），避免端点接受、通知器拒收（HALO-167）
+        if (contact == null || !SubmissionMailNotifier.isEmail(contact)) {
             return Mono.error(new IllegalArgumentException("请填写正确的邮箱地址"));
         }
         var author = StringUtils.trimToNull(body.author());

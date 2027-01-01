@@ -13,6 +13,7 @@ import java.time.Instant;
 import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -163,16 +164,21 @@ public class HighlightsEndpoint implements CustomEndpoint {
         int size = Math.min(MAX_PAGE_SIZE,
             parsePositiveInt(request.queryParam("size").orElse(String.valueOf(DEFAULT_PAGE_SIZE)),
                 DEFAULT_PAGE_SIZE));
-        return client.listAll(Highlight.class, byPostAndTextQuery(postName, null), Sort.unsorted())
-            .sort(Comparator.comparing(h -> h.getSpec().getStart() == null
-                ? 0 : h.getSpec().getStart()))
-            .skip((long) (page - 1) * size)
-            .take(size)
-            .map(this::toView)
-            .collectList()
-            .flatMap(list -> ServerResponse.ok()
+        // 服务端分页 + 元信息（HALO-170）：不再全量 listAll 进内存排序后静默截断
+        var sort = Sort.by(Sort.Order.asc("spec.start"), Sort.Order.asc("metadata.name"));
+        var pageRequest = run.halo.app.extension.PageRequestImpl.of(page, size, sort);
+        return client.listBy(Highlight.class, byPostAndTextQuery(postName, null), pageRequest)
+            .map(result -> {
+                var items = result.getItems() == null
+                    ? List.<HighlightView>of()
+                    : result.getItems().stream().map(this::toView).toList();
+                var total = result.getTotal();
+                boolean hasMore = (long) page * size < total;
+                return new HighlightPage(items, total, page, size, hasMore);
+            })
+            .flatMap(result -> ServerResponse.ok()
                 .contentType(MediaType.APPLICATION_JSON)
-                .bodyValue(list))
+                .bodyValue(result))
             .doOnError(error -> log.error("查询划线失败 postName={}", postName, error));
     }
 
@@ -186,8 +192,10 @@ public class HighlightsEndpoint implements CustomEndpoint {
                 .contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(body))
             .onErrorResume(IllegalArgumentException.class, e -> badRequest(e.getMessage()))
-            .transformDeferred(RateLimiterOperator.of(writeLimiterFor(request)))
             .transformDeferred(RateLimiterOperator.of(globalWriteLimiter()))
+            /* 顺序不能反（HALO-203）：后应用的限流器在更外层先执行——IP 限流必须先于全站限流
+               扣配额，否则单 IP 每次被 IP 限流拒绝前都已消耗一个全站配额，60 次就能把全站打满。 */
+            .transformDeferred(RateLimiterOperator.of(writeLimiterFor(request)))
             .onErrorResume(RequestNotPermitted.class, e -> tooManyRequests());
     }
 
@@ -218,8 +226,8 @@ public class HighlightsEndpoint implements CustomEndpoint {
                 .contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(body))
             .onErrorResume(IllegalArgumentException.class, e -> badRequest(e.getMessage()))
-            .transformDeferred(RateLimiterOperator.of(writeLimiterFor(request)))
             .transformDeferred(RateLimiterOperator.of(globalWriteLimiter()))
+            .transformDeferred(RateLimiterOperator.of(writeLimiterFor(request)))
             .onErrorResume(RequestNotPermitted.class, e -> tooManyRequests());
     }
 
@@ -286,8 +294,12 @@ public class HighlightsEndpoint implements CustomEndpoint {
         if (req.end - req.start != req.text.length()) {
             return Mono.error(new IllegalArgumentException("start/end 偏移与文本长度不一致"));
         }
-        // 文章必须真实存在，防止匿名接口给不存在的 postName 灌垃圾数据
+        // 文章必须真实存在且已发布未删除（HALO-173）：草稿/私密/已删文章不可划线，
+        // 统一返回「文章不存在」，不给草稿名探测当预言机。
         return client.fetch(run.halo.app.core.extension.content.Post.class, req.postName)
+            .filter(post -> post.getSpec() != null
+                && Boolean.TRUE.equals(post.getSpec().getPublish())
+                && !Boolean.TRUE.equals(post.getSpec().getDeleted()))
             .switchIfEmpty(Mono.error(new IllegalArgumentException("文章不存在")))
             .thenReturn(req);
     }
@@ -573,6 +585,10 @@ public class HighlightsEndpoint implements CustomEndpoint {
         public String text;
         public String sign;
     }
+
+    /** 分页结果：items 为当前页划线，total/hasMore 供前端翻页（HALO-170）。 */
+    public record HighlightPage(java.util.List<HighlightView> items, long total, int page,
+        int size, boolean hasMore) {}
 
     public static class HighlightView {
         public String name;

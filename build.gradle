@@ -6,7 +6,7 @@ plugins {
 }
 
 group 'run.halo.signature'
-version '0.0.20'
+version '0.0.21'
 
 repositories {
     maven { url 'https://maven.aliyun.com/repository/public' }
@@ -44,8 +44,8 @@ tasks.withType(JavaCompile).configureEach {
 }
 
 node {
-    // 使用开发机已有的 Node，避免构建时再下载一份。
-    download = false
+    // 允许在未预装对应 Node 的机器上自动下载，避免构建环境强依赖本机版本（HALO-109）
+    download = true
     version = '24.15.0'
     pnpmVersion = '10.22.0'
     nodeProjectDir = file("${project.projectDir}/ui")
@@ -60,9 +60,16 @@ tasks.register('buildFrontend', PnpmTask) {
     dependsOn('installDepsForUI')
 }
 
-// 控制台前端必须先构建完成，否则打进 jar 的是上一版界面。
-tasks.named('processResources') {
-    dependsOn('buildFrontend')
+// 控制台前端必须先构建完成，否则打进 jar 的是上一版界面；
+// 但只跑后端测试（./gradlew test）时不触发 pnpm install/build（HALO-109）。
+def testOnlyInvocation = gradle.startParameter.taskNames.every { taskName ->
+    def lower = taskName.toLowerCase()
+    lower == 'test' || lower.endsWith(':test') || lower == 'check' || lower.endsWith(':check')
+}
+if (!testOnlyInvocation) {
+    tasks.named('processResources') {
+        dependsOn('buildFrontend')
+    }
 }
 
 halo {

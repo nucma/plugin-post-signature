@@ -374,6 +374,10 @@ public class SubmissionMcpToolProvider implements McpToolProvider {
                     return Mono.error(() -> new McpToolException("INVALID_ARGUMENT",
                         "Submission has no spec."));
                 }
+                if ("APPROVING".equals(spec.getStatus())) {
+                    return Mono.error(() -> new McpToolException("INVALID_ARGUMENT",
+                        "This submission is being accepted right now. Try again later."));
+                }
                 if ("REJECTED".equals(spec.getStatus())) {
                     return Mono.error(() -> new McpToolException("INVALID_ARGUMENT",
                         "A rejected submission cannot be marked as done. "
@@ -405,6 +409,10 @@ public class SubmissionMcpToolProvider implements McpToolProvider {
                 if (spec == null) {
                     return Mono.error(() -> new McpToolException("INVALID_ARGUMENT",
                         "Submission has no spec."));
+                }
+                if ("APPROVING".equals(spec.getStatus())) {
+                    return Mono.error(() -> new McpToolException("INVALID_ARGUMENT",
+                        "This submission is being accepted right now. Try again later."));
                 }
                 spec.setStatus("PENDING");
                 // 恢复待处理时旧审核令牌作废；本动作按设计不发任何通知。

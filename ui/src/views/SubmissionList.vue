@@ -1,5 +1,5 @@
 <script lang="ts" setup>
-import { computed, onMounted, ref, watch } from "vue";
+import { onMounted, ref, watch } from "vue";
 import {
   Dialog,
   IconArrowDown,
@@ -20,7 +20,11 @@ import {
   updateSubmissionStatus,
 } from "@/api/submissions";
 import type { Submission } from "@/types/submission";
+import { useUiPermissions } from "@/composables/use-ui-permissions";
 import SubmissionDetailModal from "./SubmissionDetailModal.vue";
+
+const { can } = useUiPermissions();
+const canManage = () => can("plugin:signature:submission:manage");
 
 const page = ref(1);
 const size = ref(20);
@@ -34,6 +38,7 @@ const detail = ref<Submission | undefined>(undefined);
 const statusOptions = [
   { label: "全部状态", value: undefined },
   { label: "待处理", value: "PENDING" },
+  { label: "采纳中", value: "APPROVING" },
   { label: "已采纳", value: "APPROVED" },
   { label: "已处理", value: "DONE" },
   { label: "已驳回", value: "REJECTED" },
@@ -53,9 +58,11 @@ function statusText(status?: string): string {
       ? "已驳回"
       : status === "APPROVED"
         ? "已采纳"
-        : status === "PENDING"
-          ? "待处理"
-          : status || "未知";
+        : status === "APPROVING"
+          ? "采纳中"
+          : status === "PENDING"
+            ? "待处理"
+            : status || "未知";
 }
 
 function statusState(status?: string): "success" | "warning" | "error" | "default" {
@@ -65,9 +72,11 @@ function statusState(status?: string): "success" | "warning" | "error" | "defaul
       ? "error"
       : status === "APPROVED"
         ? "success"
-        : status === "PENDING"
+        : status === "APPROVING"
           ? "warning"
-          : "default";
+          : status === "PENDING"
+            ? "warning"
+            : "default";
 }
 
 function typeText(type?: string): string {
@@ -87,7 +96,12 @@ function sourceText(source?: string): string {
 async function fetchList() {
   loading.value = true;
   try {
-    const data = await listSubmissions({ page: page.value, size: size.value });
+    // 状态筛选交给后端 fieldSelector，total 与列表口径一致，翻页不再跳变（HALO-101）
+    const data = await listSubmissions({
+      page: page.value,
+      size: size.value,
+      status: statusFilter.value,
+    });
     items.value = data.items || [];
     total.value = data.total || 0;
   } catch (error) {
@@ -98,15 +112,11 @@ async function fetchList() {
   }
 }
 
-// 状态筛选：前端过滤（数据量通常不大，避免后端加查询参数）
-const filteredItems = computed(() => {
-  if (!statusFilter.value) return items.value;
-  return items.value.filter((s) => s.spec.status === statusFilter.value);
-});
-
-watch([page, size], fetchList);
+watch([page, size, statusFilter], fetchList);
 watch(statusFilter, () => {
-  page.value = 1;
+  if (page.value !== 1) {
+    page.value = 1;
+  }
 });
 
 onMounted(fetchList);
@@ -169,19 +179,19 @@ function closeDetail() {
     </VPageHeader>
 
     <div class="gn-submissions :uno: space-y-4 p-4">
-      <!-- 状态说明 + 筛选：晚安后台浅紫面板 -->
-      <div class=":uno: flex flex-col gap-3 rounded-xl p-4 md:flex-row md:items-center md:justify-between" style="background:#fff;border:1px solid #efe9f6">
-        <div class=":uno: flex items-center gap-2 text-sm" style="color:#6b5a80">
+      <!-- 状态说明 + 筛选 -->
+      <div class=":uno: flex flex-col gap-3 rounded-xl border border-gray-200 bg-white p-4 dark:border-gray-700 dark:bg-gray-800 md:flex-row md:items-center md:justify-between">
+        <div class=":uno: flex items-center gap-2 text-sm text-gray-600 dark:text-gray-300">
           共 {{ total }} 篇投稿
         </div>
         <div class=":uno: flex items-center gap-2">
           <VDropdown placement="bottom-end" :distance="6">
             <button
               type="button"
-              class=":uno: inline-flex h-8 w-32 cursor-pointer items-center justify-between gap-2 rounded-lg border px-2.5 text-sm transition-colors" style="border-color:#d8cbec;background:#faf7fd;color:#4a3a6a"
+              class=":uno: inline-flex h-8 w-32 cursor-pointer items-center justify-between gap-2 rounded-lg border border-gray-200 bg-white px-2.5 text-sm text-gray-700 transition-colors dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200"
             >
               <span class=":uno: truncate">{{ statusOptions.find((o) => o.value === statusFilter)?.label || "全部状态" }}</span>
-              <IconArrowDown class=":uno: h-3.5 w-3.5 shrink-0" style="color:#8a7fa8" />
+              <IconArrowDown class=":uno: h-3.5 w-3.5 shrink-0 text-gray-400" />
             </button>
             <template #popper>
               <VDropdownItem
@@ -200,15 +210,15 @@ function closeDetail() {
       <VLoading v-if="loading" class=":uno: py-16" />
 
       <VEmpty
-        v-else-if="!filteredItems.length"
+        v-else-if="!items.length"
         title="暂无投稿"
         message="访客通过「投稿文章」页面提交的内容会显示在这里"
       />
 
-      <!-- 连续表格：晚安后台同款（整块白底 + 表头 + 细线分隔行） -->
-      <div v-else class="gn-table" style="background:#fff;border:1px solid #efe9f6;border-radius:12px;overflow:hidden">
+      <!-- 连续表格：随宿主亮暗模式切换 -->
+      <div v-else class="gn-table :uno: overflow-hidden rounded-xl border border-gray-200 bg-white dark:border-gray-700 dark:bg-gray-800">
         <!-- 表头 -->
-        <div class="gn-table-head :uno: grid items-center gap-3 px-4 py-2.5 text-xs font-semibold" style="grid-template-columns:minmax(0,2.2fr) minmax(0,1.4fr) minmax(0,1.1fr) 88px 150px;background:#faf7fd;color:#9a8fae;border-bottom:1px solid #f1edf6">
+        <div class="gn-table-head :uno: grid items-center gap-3 border-b border-gray-200 bg-gray-50 px-4 py-2.5 text-xs font-semibold text-gray-500 dark:border-gray-700 dark:bg-gray-900/40 dark:text-gray-400" style="grid-template-columns:minmax(0,2.2fr) minmax(0,1.4fr) minmax(0,1.1fr) 88px 150px">
           <span>投稿内容</span>
           <span>联系方式</span>
           <span>提交时间</span>
@@ -217,19 +227,19 @@ function closeDetail() {
         </div>
         <!-- 行 -->
         <div
-          v-for="submission in filteredItems"
+          v-for="submission in items"
           :key="submission.metadata.name"
           class="gn-table-row :uno: grid items-center gap-3 px-4 py-3"
           style="grid-template-columns:minmax(0,2.2fr) minmax(0,1.4fr) minmax(0,1.1fr) 88px 150px"
         >
           <div class=":uno: min-w-0 cursor-pointer" @click="openDetail(submission)">
-            <div class=":uno: truncate text-sm font-semibold" style="color:#4a3a6a">{{ submission.spec.title }}</div>
-            <div class=":uno: mt-1 truncate text-xs" style="color:#9a8fae">
+            <div class=":uno: truncate text-sm font-semibold text-gray-800 dark:text-gray-100">{{ submission.spec.title }}</div>
+            <div class=":uno: mt-1 truncate text-xs text-gray-500 dark:text-gray-400">
               {{ [submission.spec.author || '未填写署名', typeText(submission.spec.type), sourceText(submission.spec.source), submission.spec.postName ? '草稿 ' + submission.spec.postName.slice(0, 8) + '…' : null].filter(Boolean).join(' · ') }}
             </div>
           </div>
-          <div class=":uno: truncate text-sm" style="color:#6b5a80">{{ submission.spec.contact || '未填写联系方式' }}</div>
-          <div class=":uno: whitespace-nowrap text-sm tabular-nums" style="color:#9a8fae">
+          <div class=":uno: truncate text-sm text-gray-600 dark:text-gray-300">{{ submission.spec.contact || '未填写联系方式' }}</div>
+          <div class=":uno: whitespace-nowrap text-sm tabular-nums text-gray-500 dark:text-gray-400">
             {{ formatDatetime(submission.metadata.creationTimestamp) }}
           </div>
           <div>
@@ -237,11 +247,10 @@ function closeDetail() {
           </div>
           <div class=":uno: flex items-center justify-end gap-1.5">
             <VButton size="sm" type="secondary" @click="openDetail(submission)">详情</VButton>
-            <VDropdown placement="bottom-end" :distance="6">
+            <VDropdown v-if="canManage()" placement="bottom-end" :distance="6">
               <button
                 type="button"
-                class=":uno: inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-md border bg-white transition-colors hover:bg-[#faf7fd]"
-                style="border-color:#d8cbec;color:#8a7fa8"
+                class=":uno: inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-md border border-gray-200 bg-white text-gray-500 transition-colors hover:bg-gray-50 dark:border-gray-600 dark:bg-gray-700 dark:text-gray-300 dark:hover:bg-gray-600"
                 aria-label="更多操作"
               >
                 <IconArrowDown class=":uno: h-3.5 w-3.5" />
@@ -265,7 +274,7 @@ function closeDetail() {
         </div>
       </div>
 
-      <div v-if="total > 0" class=":uno: rounded-xl px-4 py-3" style="background:#fff;border:1px solid #efe9f6">
+      <div v-if="total > 0" class=":uno: rounded-xl border border-gray-200 bg-white px-4 py-3 dark:border-gray-700 dark:bg-gray-800">
         <VPagination
           v-model:page="page"
           v-model:size="size"
@@ -285,14 +294,11 @@ function closeDetail() {
 </template>
 
 <style scoped>
-/* 投稿管理：对齐晚安后台的连续表格 */
-.gn-submissions { color: #4a3a6a; }
-/* 行之间细线分隔，悬浮浅紫高亮 */
+/* 投稿管理：行分隔与悬浮高亮随宿主亮暗模式变化 */
 .gn-table-row {
-  border-top: 1px solid #f1edf6;
+  border-top: 1px solid var(--color-border, #e5e7eb);
   transition: background .15s ease;
 }
-.gn-table-row:hover { background: #fbf9fd; }
-.gn-submissions :deep([class*="status-dot"]) { color: #4a3a6a !important; }
-.gn-submissions :deep([class*="pagination"]) { color: #6b5a80 !important; }
+.gn-table-row:hover { background: rgba(127, 127, 127, 0.06); }
+:global(html.dark) .gn-table-row { border-top-color: #374151; }
 </style>
