@@ -59,10 +59,15 @@ metadata:
     rbac.authorization.halo.run/ui-permissions: |
       ["plugin:signature:submission:view"]
 rules:
-  # 投稿实体标准 CRUD 读取（后台「投稿管理」列表与详情）
-  - apiGroups: [ "signature.plugin.halo.run" ]
-    resources: [ "submissions" ]
-    verbs: [ "get", "list" ]
+  # 不授予 signature.plugin.halo.run/submissions 的 get/list：
+  # 标准 CRUD 会返回完整实体（含 metadata.annotations 审核令牌、spec.ip 与原始联系方式），
+  # 只读角色改走脱敏视图端点，审核权与隐私边界不再被读取权限绕过（HALO-091）。
+  # GET /plugins/PluginPostSignature/submissions-view -> 单篇/列表脱敏视图
+  # GET /plugins/PluginPostSignature/submission-status -> 投稿配置状态（无密钥）
+  - apiGroups: [ "api.plugin.halo.run" ]
+    resources: [ "plugins/submissions-view", "plugins/submission-status" ]
+    resourceNames: [ "PluginPostSignature" ]
+    verbs: [ "get" ]
 ---
 apiVersion: v1alpha1
 kind: Role

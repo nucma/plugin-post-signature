@@ -10,6 +10,7 @@ import java.util.UUID;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
+import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Component;
 
 import lombok.RequiredArgsConstructor;
@@ -19,6 +20,7 @@ import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 import run.halo.app.core.extension.notification.Reason;
 import run.halo.app.core.extension.notification.Subscription;
+import run.halo.app.extension.ListOptions;
 import run.halo.app.extension.Metadata;
 import run.halo.app.extension.ReactiveExtensionClient;
 import run.halo.app.infra.ExternalLinkProcessor;
@@ -110,26 +112,30 @@ public class SubmissionMailNotifier {
         private String receiveEmail;
         /** 管理员抄送邮箱，支持用逗号分隔写多个。 */
         private String adminEmail;
-        /** 是否给投稿人发回执 / 结果通知。 */
-        private boolean notifySubmitter = true;
-        /** 投稿页是否展示「邮箱投稿」卡片。 */
-        private boolean submitByEmail = true;
-        /** 投稿页是否展示在线表单，同时决定公开提交接口是否放行。 */
-        private boolean submitByWeb = true;
+        /**
+         * 布尔项默认 false：Jackson 反序列化「部分损坏的 JSON（缺字段）」时会保留 false，
+         * 天然 fail-closed；全新安装（没有 submission 分组）才由 {@link #defaults()} 显式开启（HALO-096）。
+         */
+        private boolean notifySubmitter = false;
+        private boolean submitByEmail = false;
+        private boolean submitByWeb = false;
         /** 新投稿通知邮件里是否附带免登录「采纳 / 驳回」按钮（默认关）。 */
         private boolean mailQuickReview = false;
         /** 快捷审核链接有效期（小时）；用 Integer 以便区分「没配」与「配了 0」。 */
-        private Integer mailQuickReviewTtlHours = (int) DEFAULT_QUICK_REVIEW_TTL.toHours();
+        private Integer mailQuickReviewTtlHours = null;
+        /** 仅内存标记：true=ConfigMap 读取异常导致的 fail-closed，用于后台告警。 */
+        private boolean configReadFailed = false;
     }
 
     private Mono<SubmissionConfig> config() {
         return settingFetcher.fetch("submission", SubmissionConfig.class)
-            // 读不到/损坏时按 fail-closed 处理：关闭公开投稿，绝不让 ConfigMap 故障把
-            // 站长已关闭的 submitByWeb 重新放开。
-            .doOnError(error -> log.warn("读取投稿设置失败，按 fail-closed（关闭公开投稿）处理: {}", error.toString()))
-            .map(cfg -> cfg == null ? failClosed() : cfg)
-            .defaultIfEmpty(failClosed())
-            .onErrorResume(error -> Mono.just(failClosed()));
+            // 区分「未配置（全新安装，走设置默认）」与「读取失败（fail-closed + 告警）」（HALO-096）
+            .map(cfg -> cfg == null ? defaults() : cfg)
+            .defaultIfEmpty(defaults())
+            .onErrorResume(error -> {
+                log.warn("读取投稿设置失败，按 fail-closed（关闭公开投稿）处理: {}", error.toString());
+                return Mono.just(failClosed());
+            });
     }
 
     /** 配置不可读时的安全兜底：公开投稿全渠道关闭、通知关闭、快捷审核关闭（HALO-175）。 */
@@ -139,6 +145,7 @@ public class SubmissionMailNotifier {
         cfg.setSubmitByEmail(false);
         cfg.setNotifySubmitter(false);
         cfg.setMailQuickReview(false);
+        cfg.setConfigReadFailed(true);
         return cfg;
     }
 
@@ -338,9 +345,14 @@ public class SubmissionMailNotifier {
                 // 没有收件人时不签发令牌：否则会覆盖并作废上一封邮件里仍有效的审核链接（HALO-176）
                 return Mono.empty();
             }
+            // 令牌签发先于 emit；若 emit 失败，必须把旧令牌恢复回去，
+            // 不能让一次发信故障静默作废上一封邮件里仍有效的审核链接（HALO-176）。
+            var previousToken = previousTokenOf(submission);
             return quickReviewAttributes(submission).flatMap(reviewAttributes -> {
                 attributes.putAll(reviewAttributes);
-                return emitTo(emails, SUBMISSION_REASON, subject, attributes);
+                return emitTo(emails, SUBMISSION_REASON, subject, attributes)
+                    .onErrorResume(error -> restorePreviousToken(submission, previousToken)
+                        .then(Mono.error(error)));
             });
         });
     }
@@ -394,6 +406,101 @@ public class SubmissionMailNotifier {
                     return Mono.just(Map.of());
                 });
         });
+    }
+
+    /** 记录签发新令牌前的旧值，用于 emit 失败时回滚。 */
+    private static java.util.Map<String, String> previousTokenOf(Submission submission) {
+        var annotations = submission == null || submission.getMetadata() == null
+            ? null : submission.getMetadata().getAnnotations();
+        if (annotations == null) {
+            return java.util.Map.of();
+        }
+        var previous = new java.util.HashMap<String, String>();
+        var token = annotations.get(ReviewTokens.ANNO_TOKEN);
+        var expires = annotations.get(ReviewTokens.ANNO_EXPIRES);
+        if (token != null) {
+            previous.put(ReviewTokens.ANNO_TOKEN, token);
+        }
+        if (expires != null) {
+            previous.put(ReviewTokens.ANNO_EXPIRES, expires);
+        }
+        return previous;
+    }
+
+    /** 发信失败后把审核令牌恢复成签发前的状态。 */
+    private Mono<Void> restorePreviousToken(Submission submission,
+        java.util.Map<String, String> previous) {
+        if (submission == null || submission.getMetadata() == null
+            || submission.getMetadata().getVersion() == null) {
+            return Mono.empty();
+        }
+        return client.fetch(Submission.class, submission.getMetadata().getName())
+            .flatMap(latest -> {
+                var annotations = latest.getMetadata().getAnnotations();
+                if (annotations == null) {
+                    annotations = new java.util.HashMap<>();
+                    latest.getMetadata().setAnnotations(annotations);
+                }
+                ReviewTokens.clear(latest);
+                annotations.putAll(previous);
+                return client.update(latest).then();
+            })
+            .onErrorResume(error -> {
+                log.warn("恢复审核令牌失败（上一封审核链接可能已作废）: {}", error.toString());
+                return Mono.empty();
+            });
+    }
+
+    /**
+     * 后台配置状态：供投稿管理页提示「未配置收稿邮箱 / 设置读取失败」（HALO-092/175）。
+     */
+    public Mono<ConfigStatus> configStatus() {
+        return config().flatMap(cfg -> staffEmails()
+            .map(emails -> new ConfigStatus(cfg.isSubmitByWeb(), cfg.isSubmitByEmail(),
+                cfg.isNotifySubmitter(), cfg.isMailQuickReview(), !emails.isEmpty(),
+                cfg.isConfigReadFailed())));
+    }
+
+    /** 后台投稿配置状态（不含任何邮箱地址与稿件内容）。 */
+    public record ConfigStatus(boolean submitByWeb, boolean submitByEmail,
+        boolean notifySubmitter, boolean mailQuickReview, boolean staffMailConfigured,
+        boolean configReadFailed) {}
+
+    /**
+     * 清理过期的匿名订阅记录（HALO-093/165）：给验证码邮箱逐个注册 Subscription，
+     * 长期运行会无限增长，启动时和发码时按阈值清理超过 {@value #SUBSCRIPTION_TTL} 的条目。
+     */
+    static final Duration SUBSCRIPTION_TTL = Duration.ofDays(1);
+    private static final int SUBSCRIPTION_PRUNE_THRESHOLD = 200;
+    private volatile long lastSubscriptionPruneAt = 0;
+
+    Mono<Void> cleanupStaleSubscriptions() {
+        long now = System.currentTimeMillis();
+        if (now - lastSubscriptionPruneAt < Duration.ofHours(1).toMillis()) {
+            return Mono.empty();
+        }
+        lastSubscriptionPruneAt = now;
+        var cutoff = Instant.now().minus(SUBSCRIPTION_TTL);
+        return client.listAll(run.halo.app.core.extension.notification.Subscription.class,
+                new ListOptions(), Sort.unsorted())
+            .filter(sub -> sub.getSpec() != null && sub.getSpec().getReason() != null
+                && SUBMISSION_VERIFY_CODE_REASON.equals(sub.getSpec().getReason().getReasonType())
+                && sub.getMetadata() != null && sub.getMetadata().getCreationTimestamp() != null
+                && sub.getMetadata().getCreationTimestamp().isBefore(cutoff))
+            .take(SUBSCRIPTION_PRUNE_THRESHOLD)
+            .flatMap(sub -> client.delete(sub).onErrorResume(error -> Mono.empty()))
+            .then();
+    }
+
+    /** 启动时清理注解里残留的历史明文审核令牌（HALO-168），只删明文、不触碰新哈希。 */
+    Mono<Void> cleanupLegacyReviewTokens() {
+        return client.listAll(Submission.class, new ListOptions(), Sort.unsorted())
+            .filter(ReviewTokens::scrubLegacyPlaintext)
+            .flatMap(submission -> client.update(submission)
+                .doOnSuccess(ignored -> log.info("已清理历史明文审核令牌: submission={}",
+                    submission.getMetadata().getName()))
+                .onErrorResume(error -> Mono.empty()))
+            .then();
     }
 
     /** 给投稿人发「投稿已收到」回执；联系方式不是邮箱就跳过。 */

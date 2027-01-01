@@ -302,6 +302,103 @@ class HighlightsEndpointTest {
         assertThat(captor.getValue().getSpec().getEnd()).isEqualTo(3);
     }
 
+    /* ---------- HALO-098/173/226/227 ---------- */
+
+    @Test
+    @DisplayName("HALO-098/173：草稿/私密/已删文章不能划线，统一返回 400 文章不存在")
+    void nonPublicPostsCannotBeHighlighted() {
+        var draft = new run.halo.app.core.extension.content.Post();
+        var spec = new run.halo.app.core.extension.content.Post.PostSpec();
+        spec.setPublish(false);
+        spec.setDeleted(false);
+        draft.setSpec(spec);
+        when(client.fetch(eq(run.halo.app.core.extension.content.Post.class), anyString()))
+            .thenReturn(Mono.just(draft));
+
+        var response = endpoint.submitHighlight(submitRequest("post-1", "文本", "sign-1")).block();
+        assertThat(response).isNotNull();
+        assertThat(response.statusCode().value()).isEqualTo(400);
+        verify(client, never()).create(any(Highlight.class));
+    }
+
+    @Test
+    @DisplayName("HALO-098：偏移超出快照正文长度被拒绝")
+    void offsetBeyondContentLengthIsRejected() {
+        var post = new run.halo.app.core.extension.content.Post();
+        var spec = new run.halo.app.core.extension.content.Post.PostSpec();
+        spec.setPublish(true);
+        spec.setDeleted(false);
+        spec.setHeadSnapshot("snap-1");
+        post.setSpec(spec);
+        when(client.fetch(eq(run.halo.app.core.extension.content.Post.class), anyString()))
+            .thenReturn(Mono.just(post));
+        var snapshot = new run.halo.app.core.extension.content.Snapshot();
+        var snapSpec = new run.halo.app.core.extension.content.Snapshot.SnapShotSpec();
+        snapSpec.setRawPatch("<p>很短</p>");
+        snapshot.setSpec(snapSpec);
+        when(client.fetch(eq(run.halo.app.core.extension.content.Snapshot.class), eq("snap-1")))
+            .thenReturn(Mono.just(snapshot));
+
+        var req = new HighlightsEndpoint.SubmitRequest();
+        req.postName = "post-1";
+        req.text = "一段很长的文本用来测试偏移越界";
+        req.sign = "sign-1";
+        req.start = 0;
+        req.end = req.text.length();
+        var response = endpoint.submitHighlight(
+            serverRequestOf(req, HighlightsEndpoint.SubmitRequest.class)).block();
+
+        assertThat(response).isNotNull();
+        assertThat(response.statusCode().value()).isEqualTo(400);
+        verify(client, never()).create(any(Highlight.class));
+    }
+
+    @Test
+    @DisplayName("HALO-226：不带分页参数返回旧数组形状并带分页头，带 page/size 返回分页对象")
+    void listHighlightsKeepsLegacyArrayShape() {
+        var record = highlight("hl-x", "post-1", "文本", "sign-1");
+        record.getSpec().setStart(10);
+        record.getSpec().setEnd(12);
+        var pageResult = new run.halo.app.extension.ListResult<>(
+            1, 200, 1, List.of(record));
+        when(client.listBy(eq(Highlight.class), any(), any()))
+            .thenReturn(Mono.just(pageResult));
+
+        var legacy = endpoint.listHighlights(listRequest("postName=post-1")).block();
+        assertThat(legacy).isNotNull();
+        assertThat(legacy.statusCode().value()).isEqualTo(200);
+        assertThat(legacy.headers().getFirst("X-Highlight-Total")).isEqualTo("1");
+        assertThat(legacy.headers().getFirst("X-Highlight-HasMore")).isEqualTo("false");
+        var body = ((org.springframework.web.reactive.function.server.EntityResponse<?>)
+            legacy).entity();
+        assertThat(body).isInstanceOf(List.class);
+        assertThat(((List<?>) body).get(0).toString()).doesNotContain("sign-1");
+
+        var paged = endpoint.listHighlights(listRequest("postName=post-1&page=1&size=50")).block();
+        assertThat(paged).isNotNull();
+        var pagedBody = ((org.springframework.web.reactive.function.server.EntityResponse<?>)
+            paged).entity();
+        assertThat(pagedBody).isInstanceOf(HighlightsEndpoint.HighlightPage.class);
+        assertThat(((HighlightsEndpoint.HighlightPage) pagedBody).total()).isEqualTo(1);
+    }
+
+    private static ServerRequest listRequest(String query) {
+        var uri = java.net.URI.create("http://localhost/highlights?" + query);
+        var request = mock(ServerRequest.class);
+        when(request.queryParam(anyString())).thenAnswer(inv -> {
+            var key = inv.getArgument(0, String.class);
+            for (var pair : query.split("&")) {
+                var kv = pair.split("=", 2);
+                if (kv[0].equals(key)) {
+                    return Optional.of(kv[1]);
+                }
+            }
+            return Optional.empty();
+        });
+        when(request.uri()).thenReturn(uri);
+        return request;
+    }
+
     /* ---------- 测试夹具 ---------- */
 
     private static ServerRequest submitRequest(String postName, String text, String sign) {

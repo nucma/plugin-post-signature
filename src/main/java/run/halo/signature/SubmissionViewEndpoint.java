@@ -1,0 +1,149 @@
+package run.halo.signature;
+
+import static org.springdoc.webflux.core.fn.SpringdocRouteBuilder.route;
+import static run.halo.app.extension.index.query.Queries.equal;
+
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+import org.apache.commons.lang3.StringUtils;
+import org.springframework.data.domain.Sort;
+import org.springframework.http.MediaType;
+import org.springframework.stereotype.Component;
+import org.springframework.web.reactive.function.server.RouterFunction;
+import org.springframework.web.reactive.function.server.ServerRequest;
+import org.springframework.web.reactive.function.server.ServerResponse;
+
+import lombok.RequiredArgsConstructor;
+import reactor.core.publisher.Mono;
+import run.halo.app.core.extension.endpoint.CustomEndpoint;
+import run.halo.app.extension.GroupVersion;
+import run.halo.app.extension.ListOptions;
+import run.halo.app.extension.PageRequestImpl;
+import run.halo.app.extension.ReactiveExtensionClient;
+import run.halo.app.plugin.ApiVersion;
+
+/**
+ * 投稿只读视图端点（HALO-091）：供「投稿查看」角色使用。
+ *
+ * <p>标准 CRD 的 get/list 会返回完整实体（含 {@code metadata.annotations} 里的审核令牌哈希、
+ * {@code spec.ip} 与 {@code spec.contact}），因此只读角色不再授予标准 CRUD 读取权限，
+ * 改由本端点输出脱敏视图：联系方式打码、永不输出 IP、注解与令牌；
+ * 内容、标题、署名、状态等审核所需字段照常提供。</p>
+ *
+ * <p>审核写操作仍然需要「投稿管理」角色或合法邮件审核令牌，只读角色无法越权审核。</p>
+ *
+ * @since 0.0.22
+ */
+@Component
+@RequiredArgsConstructor
+@ApiVersion("api.plugin.halo.run/v1alpha1")
+public class SubmissionViewEndpoint implements CustomEndpoint {
+
+    private final ReactiveExtensionClient client;
+    private final SubmissionMailNotifier mailNotifier;
+
+    @Override
+    public RouterFunction<ServerResponse> endpoint() {
+        final var tag = "api.plugin.halo.run/v1alpha1/SubmissionView";
+        return route()
+            .GET("/plugins/PluginPostSignature/submissions-view", this::listOrGet,
+                builder -> builder.operationId("ListOrGetRedactedSubmissions")
+                    .description("List or get redacted submissions for the submission view role")
+                    .tag(tag))
+            .GET("/plugins/PluginPostSignature/submission-status", this::status,
+                builder -> builder.operationId("GetSubmissionConfigStatus")
+                    .description("Submission channel and mail configuration status (no secrets)")
+                    .tag(tag))
+            .build();
+    }
+
+    @Override
+    public GroupVersion groupVersion() {
+        return GroupVersion.parseAPIVersion("api.plugin.halo.run/v1alpha1");
+    }
+
+    private Mono<ServerResponse> status(ServerRequest request) {
+        return mailNotifier.configStatus()
+            .flatMap(status -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(status));
+    }
+
+    private Mono<ServerResponse> listOrGet(ServerRequest request) {
+        var name = request.queryParam("name").filter(StringUtils::isNotBlank).orElse(null);
+        if (name != null) {
+            return client.fetch(Submission.class, name.trim())
+                .map(SubmissionViewEndpoint::redacted)
+                .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(view))
+                .switchIfEmpty(ServerResponse.status(404).contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(Map.of("title", "投稿不存在", "detail", "未找到该投稿")));
+        }
+        int page = Math.max(1, parsePositiveInt(request.queryParam("page").orElse("1"), 1));
+        int size = Math.min(100, parsePositiveInt(request.queryParam("size").orElse("20"), 20));
+        var builder = ListOptions.builder();
+        request.queryParam("status").filter(StringUtils::isNotBlank)
+            .ifPresent(status -> builder.andQuery(equal("spec.status", status.trim())));
+        return client.listBy(Submission.class, builder.build(),
+                PageRequestImpl.of(page, size, Sort.by(Sort.Order.desc("metadata.creationTimestamp"))))
+            .map(result -> new RedactedSubmissionPage(
+                result.getItems() == null ? List.<Map<String, Object>>of()
+                    : result.getItems().stream().map(SubmissionViewEndpoint::redacted).toList(),
+                result.getTotal(), page, size))
+            .flatMap(data -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(data));
+    }
+
+    /**
+     * 输出与后台 UI 相同形状的脱敏视图，绝不携带 metadata.annotations / spec.ip / 原始联系方式。
+     */
+    static Map<String, Object> redacted(Submission submission) {
+        var spec = submission.getSpec();
+        var metadata = submission.getMetadata();
+        var redactedSpec = new java.util.LinkedHashMap<String, Object>();
+        redactedSpec.put("title", spec == null ? null : spec.getTitle());
+        redactedSpec.put("content", spec == null ? null : spec.getContent());
+        redactedSpec.put("author", spec == null ? null : spec.getAuthor());
+        redactedSpec.put("contact", maskContact(spec == null ? null : spec.getContact()));
+        redactedSpec.put("type", spec == null ? null : spec.getType());
+        redactedSpec.put("url", spec == null ? null : spec.getUrl());
+        redactedSpec.put("source", spec == null ? null : spec.getSource());
+        redactedSpec.put("status", spec == null ? null : spec.getStatus());
+        redactedSpec.put("postName", spec == null ? null : spec.getPostName());
+        return Map.of(
+            "metadata", Map.of(
+                "name", metadata == null ? null : metadata.getName(),
+                "creationTimestamp", metadata == null || metadata.getCreationTimestamp() == null
+                    ? null : metadata.getCreationTimestamp().toString()),
+            "spec", redactedSpec);
+    }
+
+    /** 联系方式打码：仅保留首字符与域名，避免只读角色拿到完整联系方式（HALO-091）。 */
+    static String maskContact(String contact) {
+        if (StringUtils.isBlank(contact)) {
+            return "";
+        }
+        var trimmed = contact.trim();
+        if (!SubmissionMailNotifier.isEmail(trimmed)) {
+            return "***";
+        }
+        int at = trimmed.indexOf('@');
+        var local = trimmed.substring(0, at);
+        var domain = trimmed.substring(at + 1);
+        return local.substring(0, 1) + "***@" + domain.toLowerCase(Locale.ROOT);
+    }
+
+    private static int parsePositiveInt(String raw, int fallback) {
+        try {
+            int value = Integer.parseInt(raw.trim());
+            return value > 0 ? value : fallback;
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+
+    /** 脱敏投稿分页。 */
+    public record RedactedSubmissionPage(List<Map<String, Object>> items, long total, int page,
+        int size) {}
+}

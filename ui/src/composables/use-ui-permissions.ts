@@ -50,13 +50,26 @@ function loadPermissions(): Promise<Set<string> | null> {
  *
  * 读取失败或未完成时 `can()` 返回 false（后端已强制校验，前端只负责隐藏不可用操作）。
  */
-export function useUiPermissions(): { permissions: Ref<Set<string> | null>; can: (permission: string) => boolean } {
+export function useUiPermissions(): {
+  permissions: Ref<Set<string> | null>;
+  error: Ref<boolean>;
+  can: (permission: string) => boolean;
+  reload: () => void;
+} {
   const permissions = ref<Set<string> | null>(null);
-  onMounted(() => {
+  const error = ref(false);
+
+  function load() {
+    error.value = false;
     loadPermissions().then((granted) => {
+      if (granted === null) {
+        error.value = true;
+      }
       permissions.value = granted;
     });
-  });
+  }
+
+  onMounted(load);
 
   function can(permission: string) {
     if (!permissions.value) {
@@ -65,5 +78,5 @@ export function useUiPermissions(): { permissions: Ref<Set<string> | null>; can:
     return permissions.value.has("*") || permissions.value.has(permission);
   }
 
-  return { permissions, can };
+  return { permissions, error, can, reload: load };
 }

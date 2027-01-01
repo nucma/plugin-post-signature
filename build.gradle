@@ -6,7 +6,7 @@ plugins {
 }
 
 group 'run.halo.signature'
-version '0.0.21'
+version '0.0.22'
 
 repositories {
     maven { url 'https://maven.aliyun.com/repository/public' }
@@ -62,14 +62,48 @@ tasks.register('buildFrontend', PnpmTask) {
 
 // 控制台前端必须先构建完成，否则打进 jar 的是上一版界面；
 // 但只跑后端测试（./gradlew test）时不触发 pnpm install/build（HALO-109）。
-def testOnlyInvocation = gradle.startParameter.taskNames.every { taskName ->
-    def lower = taskName.toLowerCase()
-    lower == 'test' || lower.endsWith(':test') || lower == 'check' || lower.endsWith(':check')
+// 按 Gradle 任务图判定，而不是猜 startParameter.taskNames 的缩写（HALO-232）。
+tasks.named('processResources') {
+    dependsOn('buildFrontend')
+    // 旧目录 console 的生成物绝不进包，避免拷贝陈旧/缺失产物（HALO-108/232）
+    exclude('console/**')
 }
-if (!testOnlyInvocation) {
-    tasks.named('processResources') {
-        dependsOn('buildFrontend')
+
+def frontendNeeded = { ->
+    gradle.taskGraph.allTasks.any { task ->
+        task.name in ['build', 'assemble', 'jar', 'check']
     }
+}
+tasks.named('installDepsForUI') {
+    onlyIf { frontendNeeded() }
+}
+tasks.named('buildFrontend') {
+    onlyIf { frontendNeeded() }
+}
+
+// check 时校验 UI 产物新鲜度与输出目录，避免「check 通过但 UI 缺失/过期」的假绿（HALO-232）
+tasks.register('verifyUiArtifact') {
+    group = 'verification'
+    description = 'Verify console UI output exists under resources/ui and is newer than sources'
+    doLast {
+        def manifest = file('src/main/resources/ui/ui-plugin.json')
+        if (!manifest.exists()) {
+            throw new GradleException('UI 产物缺失：src/main/resources/ui/ui-plugin.json，请先运行 ./gradlew buildFrontend')
+        }
+        def sources = fileTree('ui/src') { include '**/*' }
+        sources.files.each { src ->
+            if (src.lastModified() > manifest.lastModified()) {
+                throw new GradleException("UI 产物过期：${src.relativePath} 晚于 ${manifest.relativePath}，请重新构建前端")
+            }
+        }
+        if (file('ui/rsbuild.config.mjs').lastModified() > manifest.lastModified()) {
+            throw new GradleException('UI 构建配置已变更，请重新构建前端')
+        }
+    }
+}
+
+tasks.named('check') {
+    dependsOn('verifyUiArtifact')
 }
 
 halo {

@@ -40,10 +40,11 @@ class SubmissionPublicEndpointTest {
     private final SubmissionMailNotifier mailNotifier = mock(SubmissionMailNotifier.class);
 
     private WebTestClient web;
+    private SubmissionPublicEndpoint endpoint;
 
     @BeforeEach
     void setUp() {
-        var endpoint = new SubmissionPublicEndpoint(client, mailNotifier,
+        endpoint = new SubmissionPublicEndpoint(client, mailNotifier,
             RateLimiterRegistry.ofDefaults());
         // Halo 核心用 group-version 前缀组合 CustomEndpoint 的相对路由，这里复用同样的组合方式。
         RouterFunction<ServerResponse> router = RouterFunctions.route()
@@ -165,6 +166,138 @@ class SubmissionPublicEndpointTest {
             .exchange()
             .expectStatus().isBadRequest();
         verify(client, times(1)).create(any());
+    }
+
+    @Test
+    @DisplayName("HALO-204：单 IP 刷满自身限流不消耗全站配额，其他 IP 仍可投稿")
+    void ipRateLimitDoesNotConsumeGlobalQuota() {
+        when(mailNotifier.submissionConfig()).thenReturn(Mono.just(config(true, true)));
+        var body = new SubmissionPublicEndpoint.SubmissionRequest(
+            "标题", "正文", "visitor@example.com", "访客", "article", null, null);
+        // 同一 IP 连续 60 次：前 3 次进校验（400），后 57 次被 IP 限流挡住（429）
+        var limited = 0;
+        for (int i = 0; i < 60; i++) {
+            var response = endpoint.createSubmission(requestFrom("203.0.113.55", body)).block();
+            if (response != null && response.statusCode().value() == 429) {
+                limited++;
+            }
+        }
+        org.assertj.core.api.Assertions.assertThat(limited).isEqualTo(57);
+
+        // 另一 IP 仍能进入业务链（验证码校验失败 400，而不是被全站限流拒绝 429）
+        var other = endpoint.createSubmission(requestFrom("203.0.113.56", body)).block();
+        org.assertj.core.api.Assertions.assertThat(other).isNotNull();
+        org.assertj.core.api.Assertions.assertThat(other.statusCode().value()).isEqualTo(400);
+    }
+
+    private static org.springframework.web.reactive.function.server.ServerRequest requestFrom(
+        String ip, SubmissionPublicEndpoint.SubmissionRequest body) {
+        var request = org.mockito.Mockito.mock(
+            org.springframework.web.reactive.function.server.ServerRequest.class);
+        when(request.remoteAddress())
+            .thenReturn(java.util.Optional.of(new java.net.InetSocketAddress(ip, 12345)));
+        when(request.headers())
+            .thenReturn(org.mockito.Mockito.mock(
+                org.springframework.web.reactive.function.server.ServerRequest.Headers.class));
+        when(request.bodyToMono(SubmissionPublicEndpoint.SubmissionRequest.class))
+            .thenReturn(Mono.just(body));
+        return request;
+    }
+
+    @Test
+    @DisplayName("HALO-167/171：重发验证码不作废上一个仍然有效的验证码")
+    void resendDoesNotInvalidatePreviousCode() throws Exception {
+        when(mailNotifier.submissionConfig()).thenReturn(Mono.just(config(true, true)));
+        when(mailNotifier.sendVerifyCode(any(), any())).thenReturn(Mono.empty());
+        when(mailNotifier.notifyAsync(any())).thenReturn(Mono.empty());
+        when(client.listAll(any(), any(), any())).thenReturn(reactor.core.publisher.Flux.empty());
+        when(client.create(any())).thenAnswer(inv -> Mono.just(inv.getArgument(0)));
+
+        web.post().uri(SEND_CODE)
+            .bodyValue(Map.of("email", "visitor@example.com"))
+            .exchange().expectStatus().isOk();
+        var captor = org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(mailNotifier).sendVerifyCode(org.mockito.ArgumentMatchers.eq("visitor@example.com"),
+            captor.capture());
+        var firstCode = captor.getValue();
+
+        // 模拟 60 秒冷却已过：直接替换 bucket.lastIssuedAt 以便复测重发
+        var field = org.springframework.util.ReflectionUtils.findField(
+            SubmissionPublicEndpoint.class, "emailCodes");
+        field.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        var codes = (Map<String, Object>) org.springframework.util.ReflectionUtils
+            .getField(field, endpoint);
+        var bucket = codes.get("visitor@example.com");
+        var lastIssued = bucket.getClass().getDeclaredField("lastIssuedAt");
+        lastIssued.setAccessible(true);
+        lastIssued.setLong(bucket, System.currentTimeMillis() - 120_000L);
+
+        web.post().uri(SEND_CODE)
+            .bodyValue(Map.of("email", "visitor@example.com"))
+            .exchange().expectStatus().isOk();
+
+        var body = new java.util.HashMap<>(validBody());
+        body.put("emailCode", firstCode);
+        web.post().uri(SUBMIT)
+            .bodyValue(body)
+            .exchange()
+            .expectStatus().isOk();
+    }
+
+    @Test
+    @DisplayName("HALO-230：send-code 非法 JSON 返回 400 而不是 500")
+    void sendCodeRejectsInvalidJsonWith400() {
+        when(mailNotifier.submissionConfig()).thenReturn(Mono.just(config(true, true)));
+        web.post().uri(SEND_CODE)
+            .contentType(org.springframework.http.MediaType.APPLICATION_JSON)
+            .bodyValue("{bad json")
+            .exchange()
+            .expectStatus().isBadRequest();
+    }
+
+    @Test
+    @DisplayName("HALO-112/172/228：邮箱大小写变体归一，同邮箱并发只保留一篇 PENDING")
+    void contactNormalizedAndDuplicateRejected() {
+        when(mailNotifier.submissionConfig()).thenReturn(Mono.just(config(true, true)));
+        when(mailNotifier.sendVerifyCode(any(), any())).thenReturn(Mono.empty());
+        when(mailNotifier.notifyAsync(any())).thenReturn(Mono.empty());
+
+        var pending = new java.util.ArrayList<run.halo.signature.Submission>();
+        when(client.listAll(any(), any(), any())).thenAnswer(inv ->
+            reactor.core.publisher.Flux.fromIterable(java.util.List.copyOf(pending)));
+        when(client.create(any())).thenAnswer(inv -> {
+            var created = (run.halo.signature.Submission) inv.getArgument(0);
+            pending.add(created);
+            return Mono.just(created);
+        });
+        when(client.delete(any())).thenAnswer(inv -> {
+            pending.remove(inv.getArgument(0));
+            return Mono.just(inv.getArgument(0));
+        });
+
+        web.post().uri(SEND_CODE)
+            .bodyValue(Map.of("email", "Visitor@Example.com"))
+            .exchange().expectStatus().isOk();
+        var captor = org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(mailNotifier).sendVerifyCode(org.mockito.ArgumentMatchers.eq("visitor@example.com"),
+            captor.capture());
+
+        var body = new java.util.HashMap<>(validBody());
+        body.put("contact", "VISITOR@EXAMPLE.COM");
+        body.put("emailCode", captor.getValue());
+        web.post().uri(SUBMIT)
+            .bodyValue(body)
+            .exchange()
+            .expectStatus().isOk();
+        // 第二篇同邮箱（不同大小写）被去重
+        web.post().uri(SUBMIT)
+            .bodyValue(body)
+            .exchange()
+            .expectStatus().isBadRequest();
+        org.assertj.core.api.Assertions.assertThat(pending).hasSize(1);
+        org.assertj.core.api.Assertions.assertThat(pending.get(0).getSpec().getContact())
+            .isEqualTo("visitor@example.com");
     }
 
     private static SubmissionMailNotifier.SubmissionConfig config(boolean email, boolean web) {

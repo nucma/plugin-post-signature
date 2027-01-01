@@ -143,7 +143,7 @@ function isConflictError(error: unknown): boolean {
 .byline-dialog__post {
   margin: 0 0 4px;
   font-size: 13px;
-  color: #6b7280;
+  color: var(--halo-text-color-secondary, #6b7280);
   line-height: 1.6;
   word-break: break-all;
 }
@@ -151,7 +151,7 @@ function isConflictError(error: unknown): boolean {
 .byline-dialog__label {
   font-size: 13px;
   font-weight: 500;
-  color: #374151;
+  color: var(--halo-text-color-primary, #374151);
 }
 
 .byline-dialog__input {
@@ -159,12 +159,20 @@ function isConflictError(error: unknown): boolean {
   padding: 8px 10px;
   font-family: inherit;
   font-size: 14px;
-  color: #111827;
-  background: #fff;
-  border: 1px solid #d1d5db;
+  color: var(--halo-text-color-primary, #111827);
+  background: var(--halo-bg-color-base, #fff);
+  border: 1px solid var(--halo-border-color, #d1d5db);
   border-radius: 6px;
   outline: none;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+:global(html.dark) .byline-dialog__post { color: #9ca3af; }
+:global(html.dark) .byline-dialog__label { color: #e5e7eb; }
+:global(html.dark) .byline-dialog__input {
+  background: #1f2937;
+  color: #f3f4f6;
+  border-color: #4b5563;
 }
 
 .byline-dialog__input:focus {
@@ -176,6 +184,7 @@ function isConflictError(error: unknown): boolean {
   margin: 4px 0 0;
   font-size: 12px;
   line-height: 1.7;
-  color: #9ca3af;
+  color: var(--halo-text-color-secondary, #9ca3af);
 }
+:global(html.dark) .byline-dialog__hint { color: #9ca3af; }
 </style>

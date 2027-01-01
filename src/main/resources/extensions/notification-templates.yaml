@@ -63,7 +63,7 @@ spec:
       感谢你向全国高校自媒体联盟（NUCMA）投稿。
       很抱歉，你的稿件「[(${title})]」暂时未能被采用。
       [(${reason})]
-      如有疑问，请直接回复本邮件。
+      如有疑问，请通过本站公布的联系方式与编辑部联系。
     htmlBody: |
       <div style="max-width:640px;margin:0 auto;color:#172033;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Microsoft YaHei',sans-serif;line-height:1.7;">
         <div style="border:1px solid #e5e7eb;border-radius:8px;overflow:hidden;background:#fff;">
@@ -74,7 +74,7 @@ spec:
           <div style="padding:22px 24px;">
             <p style="margin:0 0 12px;">感谢你的投稿。很抱歉，稿件「<strong th:text="${title}"></strong>」暂时未能被采用。</p>
             <p th:if="${reason != null and reason != ''}" style="margin:0 0 12px;padding:12px;background:#f9fafb;border-radius:6px;" th:text="${reason}"></p>
-            <p style="margin:0;color:#64748b;font-size:13px;">如有疑问，请直接回复本邮件。</p>
+            <p style="margin:0;color:#64748b;font-size:13px;">如有疑问，请通过本站公布的联系方式与编辑部联系。</p>
           </div>
         </div>
       </div>
@@ -91,7 +91,7 @@ spec:
     title: "投稿结果通知：稿件已采纳"
     rawBody: |
       恭喜！你的稿件「[(${title})]」已被采纳，编辑会在整理后排期发布，发布后可在网站文章列表看到。
-      如有疑问，请直接回复本邮件。
+      如有疑问，请通过本站公布的联系方式与编辑部联系。
     htmlBody: |
       <div style="max-width:640px;margin:0 auto;color:#172033;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Microsoft YaHei',sans-serif;line-height:1.7;">
         <div style="border:1px solid #e5e7eb;border-radius:8px;overflow:hidden;background:#fff;">
@@ -101,7 +101,7 @@ spec:
           </div>
           <div style="padding:22px 24px;">
             <p style="margin:0 0 12px;">恭喜！你的稿件「<strong th:text="${title}"></strong>」已被采纳，编辑会在整理后排期发布，发布后可在网站文章列表看到。</p>
-            <p style="margin:0;color:#64748b;font-size:13px;">如有疑问，请直接回复本邮件。</p>
+            <p style="margin:0;color:#64748b;font-size:13px;">如有疑问，请通过本站公布的联系方式与编辑部联系。</p>
           </div>
         </div>
       </div>
@@ -121,7 +121,7 @@ spec:
       稿件标题：[(${title})]
       投稿类型：[(${type})]
       我们会尽快审阅，处理结果会再发一封邮件通知你。
-      如需修改或补充，请直接回复本邮件。
+      如需修改或补充，请通过本站公布的联系方式与编辑部联系。
     htmlBody: |
       <div style="max-width:640px;margin:0 auto;color:#172033;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Microsoft YaHei',sans-serif;line-height:1.7;">
         <div style="border:1px solid #e5e7eb;border-radius:8px;overflow:hidden;background:#fff;">
@@ -137,7 +137,7 @@ spec:
               <tr th:if="${type != null and type != ''}"><td style="padding:8px 0;color:#64748b;">类型</td><td style="padding:8px 0;" th:text="${type}"></td></tr>
             </table>
             <p style="margin:16px 0 0;">我们会尽快审阅，处理结果会再发一封邮件通知你。</p>
-            <p style="margin:8px 0 0;color:#64748b;font-size:13px;">如需修改或补充，请直接回复本邮件。</p>
+            <p style="margin:8px 0 0;color:#64748b;font-size:13px;">如需修改或补充，请通过本站公布的联系方式与编辑部联系。</p>
           </div>
         </div>
       </div>
@@ -155,7 +155,7 @@ spec:
     rawBody: |
       你好，你投给全国高校自媒体联盟（NUCMA）的稿件「[(${title})]」已经收纳入库，感谢你的支持。
       后续如有排期或修改需要，编辑会再与你联系。
-      如有疑问，请直接回复本邮件。
+      如有疑问，请通过本站公布的联系方式与编辑部联系。
     htmlBody: |
       <div style="max-width:640px;margin:0 auto;color:#172033;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Microsoft YaHei',sans-serif;line-height:1.7;">
         <div style="border:1px solid #e5e7eb;border-radius:8px;overflow:hidden;background:#fff;">
@@ -167,7 +167,7 @@ spec:
           <div style="padding:22px 24px;">
             <p style="margin:0 0 16px;">你好，你投给全国高校自媒体联盟（NUCMA）的稿件「<strong th:text="${title}"></strong>」已经收纳入库，感谢你的支持。</p>
             <p style="margin:0 0 8px;">后续如有排期或修改需要，编辑会再与你联系。</p>
-            <p style="margin:0;color:#64748b;font-size:13px;">如有疑问，请直接回复本邮件。</p>
+            <p style="margin:0;color:#64748b;font-size:13px;">如有疑问，请通过本站公布的联系方式与编辑部联系。</p>
           </div>
         </div>
       </div>

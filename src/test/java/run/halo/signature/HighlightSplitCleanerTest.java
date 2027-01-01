@@ -52,6 +52,33 @@ class HighlightSplitCleanerTest {
             .thenAnswer(invocation -> Flux.fromIterable(store.values()));
         when(client.listAllNames(eq(Highlight.class), any(ListOptions.class), any(Sort.class)))
             .thenAnswer(invocation -> Flux.fromIterable(java.util.List.copyOf(store.keySet())));
+        // 分页游标查询的内存替身：按 metadata.name 升序，支持 greaterThan 游标
+        when(client.listBy(eq(Highlight.class), any(ListOptions.class),
+            any(run.halo.app.extension.PageRequest.class)))
+            .thenAnswer(invocation -> {
+                var options = (ListOptions) invocation.getArgument(1);
+                var pageRequest = (run.halo.app.extension.PageRequest) invocation.getArgument(2);
+                String foundCursor = null;
+                if (options.getFieldSelector() != null) {
+                    var matcher = java.util.regex.Pattern.compile("'([^']+)'")
+                        .matcher(options.getFieldSelector().toString());
+                    if (matcher.find()) {
+                        foundCursor = matcher.group(1);
+                    }
+                }
+                final String cursor = foundCursor;
+                var sorted = store.values().stream()
+                    .filter(h -> cursor == null
+                        || h.getMetadata().getName().compareTo(cursor) > 0)
+                    .sorted(java.util.Comparator.comparing(h -> h.getMetadata().getName()))
+                    .toList();
+                var slice = sorted.stream()
+                    .skip((long) (pageRequest.getPageNumber() - 1) * pageRequest.getPageSize())
+                    .limit(pageRequest.getPageSize())
+                    .toList();
+                return Mono.just(new run.halo.app.extension.ListResult<>(
+                    pageRequest.getPageNumber(), pageRequest.getPageSize(), sorted.size(), slice));
+            });
         when(client.fetch(eq(Highlight.class), anyString()))
             .thenAnswer(invocation -> Mono.justOrEmpty(store.get(invocation.getArgument(1))));
         when(client.create(any(Highlight.class))).thenAnswer(invocation -> {

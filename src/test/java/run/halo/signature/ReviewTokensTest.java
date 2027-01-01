@@ -116,6 +116,33 @@ class ReviewTokensTest {
             .isEqualTo(ReviewTokens.Verdict.OK);
     }
 
+    @Test
+    @DisplayName("HALO-168：历史明文令牌判 LEGACY 且可清理，绝不放行旧链接")
+    void legacyPlaintextTokenIsRejectedAndScrubbed() {
+        var submission = submission("sub-legacy");
+        var legacy = ReviewTokens.newToken(); // 43 位 base64url，与旧版明文同形态
+        submission.getMetadata().setAnnotations(new java.util.HashMap<>(
+            java.util.Map.of(ReviewTokens.ANNO_TOKEN, legacy,
+                ReviewTokens.ANNO_EXPIRES, String.valueOf(Instant.now().plusSeconds(3600).toEpochMilli()))));
+
+        assertThat(ReviewTokens.isLegacyPlaintext(legacy)).isTrue();
+        assertThat(ReviewTokens.verify(submission, legacy, Instant.now()))
+            .isEqualTo(ReviewTokens.Verdict.LEGACY);
+        assertThat(ReviewTokens.scrubLegacyPlaintext(submission)).isTrue();
+        assertThat(ReviewTokens.verify(submission, legacy, Instant.now()))
+            .isEqualTo(ReviewTokens.Verdict.MISSING);
+        assertThat(ReviewTokens.scrubLegacyPlaintext(submission)).isFalse();
+    }
+
+    @Test
+    @DisplayName("HALO-168：新哈希令牌注解中携带旧形态令牌访问时给出 LEGACY 指引")
+    void oldLinkAgainstHashedSubmissionReturnsLegacy() {
+        var submission = submission("sub-legacy-2");
+        ReviewTokens.assign(submission, Instant.now(), Duration.ofDays(7));
+        assertThat(ReviewTokens.verify(submission, ReviewTokens.newToken(), Instant.now()))
+            .isEqualTo(ReviewTokens.Verdict.LEGACY);
+    }
+
     private static Submission submission(String name) {
         var metadata = new Metadata();
         metadata.setName(name);
