@@ -6,7 +6,7 @@ plugins {
 }
 
 group 'run.halo.signature'
-version '0.0.19'
+version '0.0.20'
 
 repositories {
     maven { url 'https://maven.aliyun.com/repository/public' }
