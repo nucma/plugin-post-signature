@@ -85,6 +85,13 @@ public class SubmissionMailNotifier {
     /** 测试邮件标题，方便收件人一眼认出这是配置验证而非真实投稿。 */
     static final String TEST_MAIL_TITLE = "测试邮件";
 
+    /**
+     * 历史版本写死的默认收稿邮箱（HALO-092/175）：存量 ConfigMap 里可能仍残留，
+     * 读取时一律剔除，避免把投稿继续发往第三方邮箱。
+     */
+    static final java.util.Set<String> LEGACY_DEFAULT_EMAILS =
+        java.util.Set.of("support@nucma.cn", "admin@nucma.cn");
+
     /** 联系方式是否为邮箱：只对邮箱发回执，微信 / QQ / 手机发不了。 */
     private static final Pattern EMAIL_PATTERN =
         Pattern.compile("^[^@\\s,;]+@[^@\\s,;]+\\.[^@\\s,;]{2,}$");
@@ -125,10 +132,13 @@ public class SubmissionMailNotifier {
             .onErrorResume(error -> Mono.just(failClosed()));
     }
 
-    /** 配置不可读时的安全兜底：公开投稿关闭、快捷审核关闭，其它字段沿用默认。 */
+    /** 配置不可读时的安全兜底：公开投稿全渠道关闭、通知关闭、快捷审核关闭（HALO-175）。 */
     private static SubmissionConfig failClosed() {
         var cfg = defaults();
         cfg.setSubmitByWeb(false);
+        cfg.setSubmitByEmail(false);
+        cfg.setNotifySubmitter(false);
+        cfg.setMailQuickReview(false);
         return cfg;
     }
 
@@ -163,14 +173,17 @@ public class SubmissionMailNotifier {
             var emails = new ArrayList<String>();
             emails.addAll(parseEmails(cfg.getReceiveEmail()));
             emails.addAll(parseEmails(cfg.getAdminEmail()));
-            return emails.stream().distinct().toList();
+            return emails.stream()
+                .filter(email -> !LEGACY_DEFAULT_EMAILS.contains(email.toLowerCase(java.util.Locale.ROOT)))
+                .distinct().toList();
         });
     }
 
     /** 向投稿人邮箱发送 6 位验证码（仅用于在线投稿验证）。 */
     public Mono<Void> sendVerifyCode(String email, String code) {
         if (!isEmail(email)) {
-            return Mono.empty();
+            // 明确失败而不是空 mono，避免端点返回空响应而用户以为已发送（HALO-167）
+            return Mono.error(new IllegalArgumentException("请填写正确的邮箱地址"));
         }
         var subject = Reason.Subject.builder()
             .apiVersion("notification.halo.run/v1alpha1")
@@ -203,13 +216,22 @@ public class SubmissionMailNotifier {
      * <p>永不抛错（失败仅记日志）——邮件不能反向影响投稿入库。</p>
      */
     public Mono<Void> notifyAsync(Submission submission) {
-        return Mono.defer(() -> publishNew(submission).then(receipt(submission)))
-            .subscribeOn(Schedulers.boundedElastic())
+        // 收稿通知与投稿人回执并行、各自 10 秒超时互不取消（HALO-106）：先前的串行写法
+        // 里 staff 邮件慢或超时会连带取消回执。
+        var staff = publishNew(submission)
             .timeout(NOTIFY_TIMEOUT)
             .onErrorResume(error -> {
-                log.warn("投稿邮件通知投递失败（不影响投稿入库）: {}", error.toString());
+                log.warn("新投稿收稿通知投递失败（不影响回执）: {}", error.toString());
                 return Mono.empty();
             });
+        var receipt = receipt(submission)
+            .timeout(NOTIFY_TIMEOUT)
+            .onErrorResume(error -> {
+                log.warn("投稿回执投递失败（不影响收稿通知）: {}", error.toString());
+                return Mono.empty();
+            });
+        return Mono.whenDelayError(staff, receipt)
+            .subscribeOn(Schedulers.boundedElastic());
     }
 
     /**
@@ -311,11 +333,16 @@ public class SubmissionMailNotifier {
         attributes.put("url", spec == null ? "" : nullToEmpty(spec.getUrl()));
         attributes.put("manageUrl",
             externalLinkProcessor.processLink("/console/plugins/PluginPostSignature"));
-        return staffEmails().flatMap(emails ->
-            quickReviewAttributes(submission).flatMap(reviewAttributes -> {
+        return staffEmails().flatMap(emails -> {
+            if (emails.isEmpty()) {
+                // 没有收件人时不签发令牌：否则会覆盖并作废上一封邮件里仍有效的审核链接（HALO-176）
+                return Mono.empty();
+            }
+            return quickReviewAttributes(submission).flatMap(reviewAttributes -> {
                 attributes.putAll(reviewAttributes);
                 return emitTo(emails, SUBMISSION_REASON, subject, attributes);
-            }));
+            });
+        });
     }
 
     /**
@@ -405,10 +432,7 @@ public class SubmissionMailNotifier {
         var subject = subjectOf(submission, "投稿结果通知：稿件已采纳");
         var attributes = new HashMap<String, Object>();
         attributes.put("title", spec == null ? "" : nullToEmpty(spec.getTitle()));
-        attributes.put("postName", nullToEmpty(postName));
-        // 编辑部直达链接：采纳后投稿人（或代投的编辑）可以直接点开草稿继续加工。
-        attributes.put("editUrl", externalLinkProcessor.processLink(
-            "/console/posts/editor?name=" + nullToEmpty(postName)));
+        // 采纳通知只给结果，不向未验证的投稿邮箱泄露草稿标识与后台编辑路径（HALO-105）
         return submitterEmails(submission).flatMap(emails ->
             emitTo(emails, SUBMISSION_ACCEPTED_REASON, subject, attributes));
     }

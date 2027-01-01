@@ -3,8 +3,8 @@ kind: Plugin
 metadata:
   name: PluginPostSignature
 spec:
-  version: 0.0.20
-  requires: ">=2.27.0"
+  version: 0.0.21
+  requires: ">=2.27.0 <3.0.0"
   pluginDependencies:
     # MCP Server 在场时投稿 MCP 工具自动加入工具目录；不在场不影响插件启动。
     mcp-server?: ">=1.3.0 & <2.0.0"
@@ -13,13 +13,12 @@ spec:
     website: https://github.com/nucma
   logo: logo.svg
   displayName: "文章署名与投稿"
-  description: "在文章列表里直接为每篇文章设置自定义署名文字，写入元数据 nucma.cn/author，不绑定注册用户。"
+  description: "文章展示增强套件：在文章列表为每篇文章设置自定义署名（写入元数据 nucma.cn/author，不绑定注册用户）；提供访客在线投稿与投稿管理（含邮箱验证码、邮件通知、免登录快捷审核）；提供全网文章划线（匿名提交、合并计数）与主题阅读进度展示；并可通过 MCP 工具让 AI 助手查询、审核、采纳投稿。"
   license:
     - name: "GPL-3.0"
       url: "https://github.com/nucma/plugin-post-signature/blob/main/LICENSE"
   homepage: https://github.com/nucma/plugin-post-signature
   repo: https://github.com/nucma/plugin-post-signature
   issues: https://github.com/nucma/plugin-post-signature/issues
-  enabled: true
   settingName: plugin-post-signature-settings
   configMapName: plugin-post-signature-configmap

@@ -40,13 +40,24 @@ class SubmissionAcceptServiceTest {
         return submission;
     }
 
+    private void stubAdminUser() {
+        var user = new run.halo.app.core.extension.User();
+        var meta = new Metadata();
+        meta.setName("admin");
+        user.setMetadata(meta);
+        when(client.fetch(eq(run.halo.app.core.extension.User.class), anyString()))
+            .thenReturn(Mono.just(user));
+    }
+
     @Test
-    @DisplayName("同名文章已存在时不创建、不删除原文章，并把投稿状态回滚为 PENDING")
-    void existingPostIsNeverDeleted() {
+    @DisplayName("同名文章已存在时自动换名采纳，绝不删除或覆盖原文章（HALO-205）")
+    void existingPostIsNeverDeletedAndAcceptUsesSuffix() {
+        stubAdminUser();
         var submission = pendingSubmission();
+        var baseName = SubmissionAcceptService.deterministicPostName("sub-20270101-001");
         var existingPost = new run.halo.app.core.extension.content.Post();
         var meta = new Metadata();
-        meta.setName(SubmissionAcceptService.deterministicPostName("sub-20270101-001"));
+        meta.setName(baseName);
         existingPost.setMetadata(meta);
         existingPost.setSpec(new run.halo.app.core.extension.content.Post.PostSpec());
         existingPost.getSpec().setPublish(true);
@@ -54,23 +65,28 @@ class SubmissionAcceptServiceTest {
         when(client.fetch(Submission.class, "sub-20270101-001"))
             .thenReturn(Mono.just(submission));
         when(client.update(any(Submission.class))).thenAnswer(inv -> Mono.just(inv.getArgument(0)));
-        when(client.fetch(eq(run.halo.app.core.extension.content.Post.class), anyString()))
+        // base 名已被占用，带后缀的候选名空闲
+        when(client.fetch(eq(run.halo.app.core.extension.content.Post.class), eq(baseName)))
             .thenReturn(Mono.just(existingPost));
+        when(client.fetch(eq(run.halo.app.core.extension.content.Post.class), eq(baseName + "-2")))
+            .thenReturn(Mono.empty());
+        when(client.create(any())).thenAnswer(inv -> Mono.just(inv.getArgument(0)));
+        when(client.update(any(run.halo.app.core.extension.content.Post.class)))
+            .thenAnswer(inv -> Mono.just(inv.getArgument(0)));
 
-        var error = assertThrows(IllegalArgumentException.class,
-            () -> service.accept("sub-20270101-001", "admin").block());
-        assertEquals(true, error.getMessage().contains("已存在同名文章"));
+        var result = service.accept("sub-20270101-001", "admin").block();
 
-        // 退货杀手断言：已存在的文章不能被删除、也不能再创建同名 Post
-        verify(client, never()).delete(any());
-        verify(client, never()).create(any());
-        // 投稿状态已回滚为 PENDING，可重试
-        assertEquals("PENDING", submission.getSpec().getStatus());
+        assertEquals(baseName + "-2", result.postName());
+        // 已存在文章绝不能被删除
+        verify(client, never()).delete(existingPost);
+        assertEquals("APPROVED", submission.getSpec().getStatus());
+        assertEquals(baseName + "-2", submission.getSpec().getPostName());
     }
 
     @Test
     @DisplayName("本次新建 Post 之后失败才回滚删除该新建 Post")
     void newlyCreatedPostIsRolledBack() {
+        stubAdminUser();
         var submission = pendingSubmission();
         var createdPost = new run.halo.app.core.extension.content.Post();
         var postMeta = new Metadata();

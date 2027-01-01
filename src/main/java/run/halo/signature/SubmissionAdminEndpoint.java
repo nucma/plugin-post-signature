@@ -172,6 +172,10 @@ public class SubmissionAdminEndpoint implements CustomEndpoint {
                 if (spec == null) {
                     return Mono.error(new IllegalArgumentException("投稿数据异常"));
                 }
+                if ("APPROVING".equals(spec.getStatus())) {
+                    return Mono.error(new IllegalArgumentException(
+                        "该投稿正在被采纳处理中，请稍后再试"));
+                }
                 if ("REJECTED".equals(spec.getStatus())) {
                     return Mono.error(new IllegalArgumentException(
                         "已驳回的投稿不能标记为已处理，请先恢复为待处理"));
@@ -209,6 +213,10 @@ public class SubmissionAdminEndpoint implements CustomEndpoint {
                 var spec = submission.getSpec();
                 if (spec == null) {
                     return Mono.error(new IllegalArgumentException("投稿数据异常"));
+                }
+                if ("APPROVING".equals(spec.getStatus())) {
+                    return Mono.error(new IllegalArgumentException(
+                        "该投稿正在被采纳处理中，请稍后再试"));
                 }
                 spec.setStatus("PENDING");
                 // 恢复待处理时旧审核令牌作废：必须重新发信签发新令牌才能再用邮件审核

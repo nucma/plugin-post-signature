@@ -1,14 +1,37 @@
 <script lang="ts" setup>
-import { ref } from "vue";
+import { computed, ref } from "vue";
 import { Dialog, Toast, VButton, VModal, VSpace } from "@halo-dev/components";
 import { acceptSubmission, rejectSubmission, updateSubmissionStatus } from "@/api/submissions";
 import type { Submission } from "@/types/submission";
+import { useUiPermissions } from "@/composables/use-ui-permissions";
 
 const props = defineProps<{
   submission: Submission;
   onClose: () => void;
   onChanged: () => void;
 }>();
+
+const { can } = useUiPermissions();
+const canManage = computed(() => can("plugin:signature:submission:manage"));
+
+/** 推荐链接协议白名单（HALO-104）：只允许 http(s)，非 http(s) 一律不渲染成可点击链接。 */
+const safeUrl = computed(() => {
+  const raw = props.submission.spec.url;
+  if (!raw) return "";
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? raw : "";
+  } catch {
+    return "";
+  }
+});
+
+/** 关联文章编辑地址：postName 必须编码后再拼（HALO-104）。 */
+const postEditorUrl = computed(() => {
+  const name = props.submission.spec.postName;
+  return name ? `/console/posts/editor?name=${encodeURIComponent(name)}` : "";
+});
+
 
 const rejecting = ref(false);
 const rejectReason = ref("");
@@ -39,9 +62,11 @@ function statusText(status?: string): string {
       ? "已驳回"
       : status === "APPROVED"
         ? "已采纳"
-        : status === "PENDING"
-          ? "待处理"
-          : status || "未知";
+        : status === "APPROVING"
+          ? "采纳中"
+          : status === "PENDING"
+            ? "待处理"
+            : status || "未知";
 }
 
 async function markDone() {
@@ -135,16 +160,17 @@ async function doReject() {
         </div>
         <div v-if="submission.spec.url" class="submission-detail__meta-item">
           <span class="label">推荐链接</span>
-          <a :href="submission.spec.url" target="_blank" rel="noopener noreferrer">{{ submission.spec.url }}</a>
+          <a v-if="safeUrl" :href="safeUrl" target="_blank" rel="noopener noreferrer">{{ safeUrl }}</a>
+          <span v-else>{{ submission.spec.url }}（非 http(s) 链接，已禁止点击）</span>
         </div>
         <div v-if="submission.spec.postName" class="submission-detail__meta-item">
           <span class="label">关联文章</span>
-          <a :href="`/console/posts/editor?name=${submission.spec.postName}`" target="_self">{{ submission.spec.postName }}</a>
+          <a :href="postEditorUrl" target="_self">{{ submission.spec.postName }}</a>
         </div>
       </div>
       <div class="submission-detail__content">{{ submission.spec.content }}</div>
 
-      <div v-if="submission.spec.status === 'PENDING'" class="submission-detail__reject">
+      <div v-if="canManage && submission.spec.status === 'PENDING'" class="submission-detail__reject">
         <label class="submission-detail__reject-label" for="reject-reason">驳回原因（将发送给投稿人）</label>
         <textarea
           id="reject-reason"
@@ -161,7 +187,7 @@ async function doReject() {
       <VSpace>
         <VButton type="secondary" @click="close">关闭</VButton>
         <VButton
-          v-if="submission.spec.status === 'PENDING'"
+          v-if="canManage && submission.spec.status === 'PENDING'"
           type="primary"
           :loading="accepting"
           @click="doAccept"
@@ -169,7 +195,7 @@ async function doReject() {
           采纳并生成草稿
         </VButton>
         <VButton
-          v-if="submission.spec.status === 'PENDING'"
+          v-if="canManage && submission.spec.status === 'PENDING'"
           type="danger"
           :loading="rejecting"
           @click="doReject"
@@ -177,7 +203,7 @@ async function doReject() {
           驳回并通知
         </VButton>
         <VButton
-          v-if="submission.spec.status !== 'PENDING'"
+          v-if="canManage && submission.spec.status !== 'PENDING'"
           :type="submission.spec.status === 'DONE' ? 'secondary' : 'default'"
           @click="markDone"
         >
@@ -199,17 +225,19 @@ async function doReject() {
   grid-template-columns: 1fr 1fr;
   gap: 10px;
   padding: 12px;
-  background: #f9fafb;
+  background: var(--halo-fill-color-quaternary, #f9fafb);
   border-radius: 8px;
 }
+:global(html.dark) .submission-detail__meta { background: #1f2937; }
 .submission-detail__meta-item {
   display: flex;
   flex-direction: column;
   gap: 2px;
   font-size: 13px;
-  color: #374151;
+  color: var(--halo-text-color-primary, #374151);
   word-break: break-all;
 }
+:global(html.dark) .submission-detail__meta-item { color: #e5e7eb; }
 .submission-detail__meta-item .label {
   font-size: 12px;
   color: #9ca3af;
@@ -218,10 +246,10 @@ async function doReject() {
   padding: 12px;
   font-size: 14px;
   line-height: 1.8;
-  color: #1f2937;
+  color: var(--halo-text-color-primary, #1f2937);
   white-space: pre-wrap;
   word-break: break-word;
-  border: 1px solid #e5e7eb;
+  border: 1px solid var(--halo-border-color, #e5e7eb);
   border-radius: 8px;
   max-height: 40vh;
   overflow-y: auto;
@@ -242,14 +270,17 @@ async function doReject() {
   font-family: inherit;
   font-size: 14px;
   line-height: 1.6;
-  color: #111827;
-  background: #fff;
-  border: 1px solid #d1d5db;
+  color: var(--halo-text-color-primary, #111827);
+  background: var(--halo-bg-color-base, #fff);
+  border: 1px solid var(--halo-border-color, #d1d5db);
   border-radius: 6px;
   outline: none;
   resize: vertical;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
+:global(html.dark) .submission-detail__content { border-color: #374151; color: #e5e7eb; }
+:global(html.dark) .submission-detail__reject-label { color: #e5e7eb; }
+:global(html.dark) .submission-detail__reject-input { background: #1f2937; color: #f3f4f6; border-color: #4b5563; }
 .submission-detail__reject-input:focus {
   border-color: #dd3333;
   box-shadow: 0 0 0 2px rgba(221, 51, 51, 0.12);
