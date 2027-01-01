@@ -123,6 +123,6 @@ cd ui && pnpm install && pnpm build     # 控制台前端，产物进 src/main/r
 
 ## 版本
 
-`0.MINOR.PATCH`，tag 与版本号一致、不加 `v`。当前 `0.0.22`（Halo `>=2.27.0`；`@halo-dev/ui-plugin-bundler-kit` 仅对简单 `>=x.y.z` 生成 ESM `ui-plugin.json`，故暂不加版本上界）。
+`0.MINOR.PATCH`，tag 与版本号一致、不加 `v`。当前 `0.0.23`（Halo `>=2.27.0`；`@halo-dev/ui-plugin-bundler-kit` 仅对简单 `>=x.y.z` 生成 ESM `ui-plugin.json`，故暂不加版本上界）。
 
 **兼容说明**：`0.0.22` 起审核令牌改为哈希存储，旧版明文审核链接失效，需重新发送审核邮件；划线列表不传 `page/size` 时保持旧数组响应，传分页参数时返回 `{items,total,page,size,hasMore}` 并附 `X-Highlight-Total` / `X-Highlight-HasMore` 响应头。

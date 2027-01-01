@@ -18,6 +18,7 @@ import {
   deleteSubmission,
   getSubmissionStatus,
   listSubmissions,
+  resendReviewMail,
   updateSubmissionStatus,
   type SubmissionConfigStatus,
 } from "@/api/submissions";
@@ -157,6 +158,16 @@ async function markDone(submission: Submission) {
   }
 }
 
+async function resendReview(submission: Submission) {
+  try {
+    await resendReviewMail(submission.metadata.name);
+    Toast.success("已重发通知邮件并签发新的审核链接");
+  } catch (error) {
+    console.error("重发审核邮件失败", error);
+    Toast.error("重发失败，请检查是否已配置收稿邮箱");
+  }
+}
+
 function removeSubmission(submission: Submission) {
   Dialog.warning({
     title: "删除这篇投稿？",
@@ -191,7 +202,7 @@ function closeDetail() {
         <IconRefreshLine class=":uno: h-5 w-5" />
       </template>
       <template #actions>
-        <VButton v-tooltip="'刷新'" aria-label="刷新投稿列表" size="sm" type="secondary" @click="fetchList">
+        <VButton v-tooltip="'刷新'" aria-label="刷新投稿列表" size="sm" type="secondary" @click="() => fetchList()">
           <template #icon>
             <IconRefreshLine class=":uno: h-4 w-4" />
           </template>
@@ -306,6 +317,9 @@ function closeDetail() {
                 <VDropdownItem v-if="submission.spec.status === 'PENDING'" @click="openDetail(submission)">
                   <span class=":uno: whitespace-nowrap">驳回</span>
                 </VDropdownItem>
+                <VDropdownItem v-if="submission.spec.status === 'PENDING'" @click="resendReview(submission)">
+                  <span class=":uno: whitespace-nowrap">重发审核邮件</span>
+                </VDropdownItem>
                 <VDropdownItem @click="removeSubmission(submission)">
                   <span class=":uno: whitespace-nowrap text-red-600">删除</span>
                 </VDropdownItem>
@@ -329,7 +343,7 @@ function closeDetail() {
       v-if="detail"
       :submission="detail"
       @close="closeDetail"
-      @changed="fetchList"
+      @changed="() => fetchList()"
     />
   </div>
 </template>

@@ -41,7 +41,7 @@ spec:
           name: mailQuickReview
           key: mailQuickReview
           label: 邮件免登录审核
-          help: 开启后「新投稿」通知邮件里会多出「采纳 / 驳回」按钮，点开无需登录即可处理。邮件被转发就等于把审核权转出去，默认关闭；确认收稿邮箱只有编辑部在用再打开
+          help: 开启后「新投稿」通知邮件里会多出「采纳 / 驳回」按钮，点开无需登录即可处理。邮件被转发就等于把审核权转出去，默认关闭；确认收稿邮箱只有编辑部在用再打开。回复地址（Reply-To）由站点 SMTP 通知器决定，不保证指向收稿邮箱，请勿直接回复邮件审核（HALO-176）
           value: false
         - $formkit: number
           name: mailQuickReviewTtlHours

@@ -60,12 +60,19 @@ public class HighlightSplitCleaner {
 
     /** 同一进程内防止插件重复启动导致任务并发执行。 */
     private final AtomicBoolean running = new AtomicBoolean(false);
-    /** 插件 stop 时置位：已完成的分页循环不再派发任何删改（HALO-099）。 */
+    /** 插件 stop 时置位：每次删改前都检查，已派发的批次也不会继续写（HALO-099）。 */
     private final AtomicBoolean stopped = new AtomicBoolean(false);
+    /** 快速停启时上一轮尚未结束，本轮排队补跑，避免整轮清理缺失（HALO-270）。 */
+    private final AtomicBoolean rerunRequested = new AtomicBoolean(false);
 
     /** 插件停用/卸载时调用，立即阻止后续批次的删改派发。 */
     public void stop() {
         stopped.set(true);
+    }
+
+    /** 包级可见，供单测确认补跑轮次已结束。 */
+    boolean isRunning() {
+        return running.get();
     }
 
     /**
@@ -73,11 +80,16 @@ public class HighlightSplitCleaner {
      * 按页取实体而非 listAllNames + 逐条 fetch，消除 N+1 与全量内存尖峰（HALO-099）。
      */
     public Mono<CleanupResult> runOnce() {
-        if (stopped.get() || !running.compareAndSet(false, true)) {
-            log.info("划线去重任务已停止或正在执行，跳过本次触发");
+        if (stopped.get()) {
+            log.info("划线去重任务已停止，跳过本次触发");
             return Mono.just(CleanupResult.zero());
         }
-        stopped.set(false);
+        if (!running.compareAndSet(false, true)) {
+            // 上一轮仍在执行：排队补跑，不丢整轮清理（HALO-270）
+            rerunRequested.set(true);
+            log.info("划线去重任务正在执行，已排队补跑");
+            return Mono.just(CleanupResult.zero());
+        }
         return scanAfter(null, 0)
             .doOnSuccess(result -> {
                 if (!result.isNoop()) {
@@ -85,7 +97,15 @@ public class HighlightSplitCleaner {
                 }
             })
             .doOnError(error -> log.warn("划线去重任务失败（不影响插件运行）", error))
-            .doFinally(signal -> running.set(false));
+            .doFinally(signal -> {
+                running.set(false);
+                if (rerunRequested.compareAndSet(true, false) && !stopped.get()) {
+                    reactor.core.publisher.Mono.defer(this::runOnce)
+                        .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
+                        .subscribe(result -> log.info("划线去重补跑完成：{}", result),
+                            error -> log.warn("划线去重补跑失败", error));
+                }
+            });
     }
 
     /** 以 metadata.name 为游标逐页分页扫描：删除不会让游标左移漏项，也不是全量 listAll（HALO-099）。 */
@@ -124,7 +144,10 @@ public class HighlightSplitCleaner {
                 .add(highlight);
         }
         return Flux.fromIterable(grouped.entrySet())
-            .concatMap(entry -> {
+            .flatMap(entry -> {
+                if (stopped.get()) {
+                    return Mono.just(CleanupResult.zero());
+                }
                 var local = entry.getValue();
                 var canonicalName = entry.getKey();
                 // 单条且已是确定性命名的记录：已是终态，无需查询/写入（幂等重跑靠这里跳过）
@@ -138,12 +161,14 @@ public class HighlightSplitCleaner {
                         Sort.unsorted())
                     .collectList()
                     .map(full -> full.isEmpty() ? local : full)
-                    .flatMap(full -> cleanGroup(canonicalName, full))
+                    .flatMap(full -> stopped.get()
+                        ? Mono.just(CleanupResult.zero())
+                        : cleanGroup(canonicalName, full))
                     .onErrorResume(error -> {
                         log.warn("划线去重失败 key={}", canonicalName, error);
                         return Mono.just(CleanupResult.zero());
                     });
-            })
+            }, 4)
             .reduce(CleanupResult.zero(), CleanupResult::plus);
     }
 
@@ -228,11 +253,19 @@ public class HighlightSplitCleaner {
      * 重新吸收一轮；轮次耗尽则保留该记录（宁可留着稍后再清，也不丢签名）。
      */
     private Mono<Void> absorbAndDelete(String canonicalName, String redundantName, int remaining) {
+        if (stopped.get()) {
+            return Mono.empty();
+        }
         return client.fetch(Highlight.class, redundantName)
             .switchIfEmpty(Mono.empty())
             .flatMap(redundant -> mergeSigners(canonicalName, signersOf(redundant))
-                .flatMap(canonical -> client.fetch(Highlight.class, redundantName)
+                .flatMap(canonical -> stopped.get()
+                    ? Mono.<Void>empty()
+                    : client.fetch(Highlight.class, redundantName)
                     .flatMap(latest -> {
+                        if (stopped.get()) {
+                            return Mono.<Void>empty();
+                        }
                         if (!signersOf(canonical).containsAll(signersOf(latest))) {
                             return remaining <= 0
                                 ? Mono.<Void>empty()
@@ -250,8 +283,15 @@ public class HighlightSplitCleaner {
      */
     private Mono<Highlight> mergeSigners(String canonicalName, Set<String> incoming) {
         var additions = incoming == null ? Set.<String>of() : new LinkedHashSet<>(incoming);
-        return Mono.defer(() -> client.fetch(Highlight.class, canonicalName)
+        return Mono.defer(() -> {
+            if (stopped.get()) {
+                return Mono.empty();
+            }
+            return client.fetch(Highlight.class, canonicalName)
                 .flatMap(latest -> {
+                    if (stopped.get()) {
+                        return Mono.just(latest);
+                    }
                     var spec = latest.getSpec();
                     if (spec == null) {
                         return Mono.just(latest);
@@ -263,7 +303,8 @@ public class HighlightSplitCleaner {
                     }
                     spec.setSigners(merged);
                     return client.update(latest);
-                }))
+                });
+        })
             .retryWhen(Retry.backoff(3, Duration.ofMillis(100))
                 .filter(HighlightsEndpoint::isOptimisticLockFailure));
     }

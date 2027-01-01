@@ -3,13 +3,19 @@ package run.halo.signature;
 import static org.springdoc.webflux.core.fn.SpringdocRouteBuilder.route;
 import static run.halo.app.extension.index.query.Queries.equal;
 
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.data.domain.Sort;
 import org.springframework.http.MediaType;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.ReactiveSecurityContextHolder;
+import org.springframework.security.core.context.SecurityContext;
 import org.springframework.stereotype.Component;
 import org.springframework.web.reactive.function.server.RouterFunction;
 import org.springframework.web.reactive.function.server.ServerRequest;
@@ -18,6 +24,7 @@ import org.springframework.web.reactive.function.server.ServerResponse;
 import lombok.RequiredArgsConstructor;
 import reactor.core.publisher.Mono;
 import run.halo.app.core.extension.endpoint.CustomEndpoint;
+import run.halo.app.core.user.service.RoleService;
 import run.halo.app.extension.GroupVersion;
 import run.halo.app.extension.ListOptions;
 import run.halo.app.extension.PageRequestImpl;
@@ -41,8 +48,13 @@ import run.halo.app.plugin.ApiVersion;
 @ApiVersion("api.plugin.halo.run/v1alpha1")
 public class SubmissionViewEndpoint implements CustomEndpoint {
 
+    /** 与 roleTemplate.yaml、SubmissionMcpToolProvider 保持一致的权限角色名。 */
+    static final String VIEW_ROLE = "role-template-signature-submission-view";
+    static final String MANAGE_ROLE = "role-template-signature-submission-manage";
+
     private final ReactiveExtensionClient client;
     private final SubmissionMailNotifier mailNotifier;
+    private final RoleService roleService;
 
     @Override
     public RouterFunction<ServerResponse> endpoint() {
@@ -64,17 +76,59 @@ public class SubmissionViewEndpoint implements CustomEndpoint {
         return GroupVersion.parseAPIVersion("api.plugin.halo.run/v1alpha1");
     }
 
+    /**
+     * 代码内显式鉴权（HALO-091/255）：本端点位于 api.plugin.halo.run 公开域，
+     * 核心通配 get/list 对匿名放行，不能只依赖 RBAC，必须在这里校验查看/管理角色。
+     */
+    private Mono<Boolean> hasViewAccess() {
+        return currentRoles()
+            .flatMap(roles -> roleService.contains(roles, Set.of(VIEW_ROLE, MANAGE_ROLE)))
+            .defaultIfEmpty(false)
+            .onErrorReturn(false);
+    }
+
+    /** 投稿管理角色可看完整联系方式（HALO-265）；查看角色只能看打码视图。 */
+    private Mono<Boolean> canManage() {
+        return currentRoles()
+            .flatMap(roles -> roleService.contains(roles, Set.of(MANAGE_ROLE)))
+            .defaultIfEmpty(false)
+            .onErrorReturn(false);
+    }
+
+    private Mono<Set<String>> currentRoles() {
+        return ReactiveSecurityContextHolder.getContext()
+            .map(SecurityContext::getAuthentication)
+            .filter(Authentication::isAuthenticated)
+            .map(Authentication::getName)
+            .filter(StringUtils::isNotBlank)
+            .flatMap(username -> roleService.getRolesByUsername(username)
+                .collect(Collectors.toSet()));
+    }
+
+    private static Mono<ServerResponse> forbidden() {
+        return ServerResponse.status(403).contentType(MediaType.APPLICATION_JSON)
+            .bodyValue(Map.of("title", "无权访问", "detail", "需要投稿查看或投稿管理权限"));
+    }
+
     private Mono<ServerResponse> status(ServerRequest request) {
-        return mailNotifier.configStatus()
-            .flatMap(status -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
-                .bodyValue(status));
+        return hasViewAccess().flatMap(allowed -> allowed
+            ? mailNotifier.configStatus()
+                .flatMap(status -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(status))
+            : forbidden());
     }
 
     private Mono<ServerResponse> listOrGet(ServerRequest request) {
+        return hasViewAccess().flatMap(allowed -> allowed
+            ? canManage().flatMap(manage -> doListOrGet(request, manage))
+            : forbidden());
+    }
+
+    private Mono<ServerResponse> doListOrGet(ServerRequest request, boolean manage) {
         var name = request.queryParam("name").filter(StringUtils::isNotBlank).orElse(null);
         if (name != null) {
             return client.fetch(Submission.class, name.trim())
-                .map(SubmissionViewEndpoint::redacted)
+                .map(submission -> view(submission, manage))
                 .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                     .bodyValue(view))
                 .switchIfEmpty(ServerResponse.status(404).contentType(MediaType.APPLICATION_JSON)
@@ -89,34 +143,44 @@ public class SubmissionViewEndpoint implements CustomEndpoint {
                 PageRequestImpl.of(page, size, Sort.by(Sort.Order.desc("metadata.creationTimestamp"))))
             .map(result -> new RedactedSubmissionPage(
                 result.getItems() == null ? List.<Map<String, Object>>of()
-                    : result.getItems().stream().map(SubmissionViewEndpoint::redacted).toList(),
+                    : result.getItems().stream()
+                        .map(submission -> view(submission, manage)).toList(),
                 result.getTotal(), page, size))
             .flatMap(data -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(data));
     }
 
     /**
-     * 输出与后台 UI 相同形状的脱敏视图，绝不携带 metadata.annotations / spec.ip / 原始联系方式。
+     * 输出与后台 UI 相同形状的视图，绝不携带 metadata.annotations / spec.ip；
+     * 管理角色返回完整联系方式，仅查看角色打码（HALO-091/265）。
+     * 用 LinkedHashMap 允许历史/导入数据中缺失的 metadata.name/creationTimestamp 为 null（HALO-266）。
      */
-    static Map<String, Object> redacted(Submission submission) {
+    static Map<String, Object> view(Submission submission, boolean fullContact) {
         var spec = submission.getSpec();
         var metadata = submission.getMetadata();
-        var redactedSpec = new java.util.LinkedHashMap<String, Object>();
+        var redactedSpec = new LinkedHashMap<String, Object>();
         redactedSpec.put("title", spec == null ? null : spec.getTitle());
         redactedSpec.put("content", spec == null ? null : spec.getContent());
         redactedSpec.put("author", spec == null ? null : spec.getAuthor());
-        redactedSpec.put("contact", maskContact(spec == null ? null : spec.getContact()));
+        var contact = spec == null ? null : spec.getContact();
+        redactedSpec.put("contact", fullContact ? contact : maskContact(contact));
         redactedSpec.put("type", spec == null ? null : spec.getType());
         redactedSpec.put("url", spec == null ? null : spec.getUrl());
         redactedSpec.put("source", spec == null ? null : spec.getSource());
         redactedSpec.put("status", spec == null ? null : spec.getStatus());
         redactedSpec.put("postName", spec == null ? null : spec.getPostName());
-        return Map.of(
-            "metadata", Map.of(
-                "name", metadata == null ? null : metadata.getName(),
-                "creationTimestamp", metadata == null || metadata.getCreationTimestamp() == null
-                    ? null : metadata.getCreationTimestamp().toString()),
-            "spec", redactedSpec);
+        var metadataView = new LinkedHashMap<String, Object>();
+        metadataView.put("name", metadata == null ? null : metadata.getName());
+        metadataView.put("creationTimestamp", metadata == null || metadata.getCreationTimestamp() == null
+            ? null : metadata.getCreationTimestamp().toString());
+        var result = new LinkedHashMap<String, Object>();
+        result.put("metadata", metadataView);
+        result.put("spec", redactedSpec);
+        return result;
+    }
+
+    static Map<String, Object> redacted(Submission submission) {
+        return view(submission, false);
     }
 
     /** 联系方式打码：仅保留首字符与域名，避免只读角色拿到完整联系方式（HALO-091）。 */

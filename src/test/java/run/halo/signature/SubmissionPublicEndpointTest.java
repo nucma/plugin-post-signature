@@ -1,6 +1,8 @@
 package run.halo.signature;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -46,6 +48,20 @@ class SubmissionPublicEndpointTest {
     void setUp() {
         endpoint = new SubmissionPublicEndpoint(client, mailNotifier,
             RateLimiterRegistry.ofDefaults());
+        var claimStore = new java.util.concurrent.ConcurrentHashMap<String,
+            run.halo.app.extension.ConfigMap>();
+        when(client.fetch(eq(run.halo.app.extension.ConfigMap.class), anyString()))
+            .thenAnswer(inv -> Mono.justOrEmpty(claimStore.get(inv.getArgument(1))));
+        when(client.create(any(run.halo.app.extension.ConfigMap.class))).thenAnswer(inv -> {
+            var cm = (run.halo.app.extension.ConfigMap) inv.getArgument(0);
+            claimStore.put(cm.getMetadata().getName(), cm);
+            return Mono.just(cm);
+        });
+        when(client.update(any(run.halo.app.extension.ConfigMap.class))).thenAnswer(inv -> {
+            var cm = (run.halo.app.extension.ConfigMap) inv.getArgument(0);
+            claimStore.put(cm.getMetadata().getName(), cm);
+            return Mono.just(cm);
+        });
         // Halo 核心用 group-version 前缀组合 CustomEndpoint 的相对路由，这里复用同样的组合方式。
         RouterFunction<ServerResponse> router = RouterFunctions.route()
             .path(BASE, endpoint::endpoint)
@@ -135,7 +151,7 @@ class SubmissionPublicEndpointTest {
         when(mailNotifier.sendVerifyCode(any(), any())).thenReturn(Mono.empty());
         when(mailNotifier.notifyAsync(any())).thenReturn(Mono.empty());
         when(client.listAll(any(), any(), any())).thenReturn(reactor.core.publisher.Flux.empty());
-        when(client.create(any())).thenAnswer(inv -> {
+        when(client.create(any(run.halo.signature.Submission.class))).thenAnswer(inv -> {
             var created = (run.halo.signature.Submission) inv.getArgument(0);
             if (created.getMetadata() == null) {
                 var meta = new run.halo.app.extension.Metadata();
@@ -165,7 +181,7 @@ class SubmissionPublicEndpointTest {
             .bodyValue(body)
             .exchange()
             .expectStatus().isBadRequest();
-        verify(client, times(1)).create(any());
+        verify(client, times(1)).create(any(run.halo.signature.Submission.class));
     }
 
     @Test
@@ -211,7 +227,8 @@ class SubmissionPublicEndpointTest {
         when(mailNotifier.sendVerifyCode(any(), any())).thenReturn(Mono.empty());
         when(mailNotifier.notifyAsync(any())).thenReturn(Mono.empty());
         when(client.listAll(any(), any(), any())).thenReturn(reactor.core.publisher.Flux.empty());
-        when(client.create(any())).thenAnswer(inv -> Mono.just(inv.getArgument(0)));
+        when(client.create(any(run.halo.signature.Submission.class)))
+            .thenAnswer(inv -> Mono.just(inv.getArgument(0)));
 
         web.post().uri(SEND_CODE)
             .bodyValue(Map.of("email", "visitor@example.com"))
@@ -266,7 +283,7 @@ class SubmissionPublicEndpointTest {
         var pending = new java.util.ArrayList<run.halo.signature.Submission>();
         when(client.listAll(any(), any(), any())).thenAnswer(inv ->
             reactor.core.publisher.Flux.fromIterable(java.util.List.copyOf(pending)));
-        when(client.create(any())).thenAnswer(inv -> {
+        when(client.create(any(run.halo.signature.Submission.class))).thenAnswer(inv -> {
             var created = (run.halo.signature.Submission) inv.getArgument(0);
             pending.add(created);
             return Mono.just(created);
@@ -298,6 +315,100 @@ class SubmissionPublicEndpointTest {
         org.assertj.core.api.Assertions.assertThat(pending).hasSize(1);
         org.assertj.core.api.Assertions.assertThat(pending.get(0).getSpec().getContact())
             .isEqualTo("visitor@example.com");
+    }
+
+    @Test
+    @DisplayName("HALO-260/166：错猜只计桶级次数，成功校验不给其它码连坐计次")
+    void wrongGuessDoesNotPenalizeOtherCodes() throws Exception {
+        when(mailNotifier.submissionConfig()).thenReturn(Mono.just(config(true, true)));
+        when(mailNotifier.sendVerifyCode(any(), any())).thenReturn(Mono.empty());
+        when(mailNotifier.notifyAsync(any())).thenReturn(Mono.empty());
+        when(client.listAll(any(), any(), any())).thenReturn(reactor.core.publisher.Flux.empty());
+        when(client.create(any(run.halo.signature.Submission.class)))
+            .thenAnswer(inv -> Mono.just(inv.getArgument(0)));
+
+        // 第一次发码后强制冷却过期再发一次，模拟两个有效码共存
+        web.post().uri(SEND_CODE).bodyValue(Map.of("email", "visitor@example.com"))
+            .exchange().expectStatus().isOk();
+        var captor = org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(mailNotifier).sendVerifyCode(org.mockito.ArgumentMatchers.eq("visitor@example.com"),
+            captor.capture());
+        var firstCode = captor.getValue();
+        expireCooldown();
+
+        web.post().uri(SEND_CODE).bodyValue(Map.of("email", "visitor@example.com"))
+            .exchange().expectStatus().isOk();
+
+        // 错猜 2 次（桶级计数，不触碰单 IP 每分钟 3 次提交上限），第一个码仍可用
+        for (int i = 0; i < 2; i++) {
+            var bad = new java.util.HashMap<>(validBody());
+            bad.put("emailCode", "000000".equals(firstCode) ? "111111" : "000000");
+            web.post().uri(SUBMIT).bodyValue(bad).exchange().expectStatus().isBadRequest();
+        }
+        org.assertj.core.api.Assertions.assertThat(((java.util.concurrent.atomic.AtomicInteger)
+            bucketField("failedAttempts").get(emailCodes().get("visitor@example.com"))).get())
+            .isEqualTo(2);
+
+        var good = new java.util.HashMap<>(validBody());
+        good.put("emailCode", firstCode);
+        web.post().uri(SUBMIT).bodyValue(good).exchange().expectStatus().isOk();
+        // 成功校验清零桶级错猜计数，且第二个仍有效的码未受连坐
+        var bucket = emailCodes().get("visitor@example.com");
+        org.assertj.core.api.Assertions.assertThat(
+            ((java.util.concurrent.atomic.AtomicInteger) bucketField("failedAttempts").get(bucket))
+                .get()).isZero();
+        org.assertj.core.api.Assertions.assertThat(
+            (Map<?, ?>) bucketField("codes").get(bucket)).isNotEmpty();
+        verify(client, times(1)).create(any(run.halo.signature.Submission.class));
+    }
+
+    @Test
+    @DisplayName("HALO-172：unknown IP 不参与同 IP 豁免，判重照常拒绝")
+    void unknownIpIsNotExemptFromDuplicateCheck() {
+        when(mailNotifier.submissionConfig()).thenReturn(Mono.just(config(true, true)));
+        when(mailNotifier.sendVerifyCode(any(), any())).thenReturn(Mono.empty());
+        when(client.listAll(any(), any(), any())).thenAnswer(inv -> {
+            var existing = new run.halo.signature.Submission();
+            var meta = new run.halo.app.extension.Metadata();
+            meta.setName("existing");
+            existing.setMetadata(meta);
+            var spec = new run.halo.signature.Submission.SubmissionSpec();
+            spec.setContact("visitor@example.com");
+            spec.setStatus("PENDING");
+            spec.setIp("unknown");
+            existing.setSpec(spec);
+            return reactor.core.publisher.Flux.just(existing);
+        });
+
+        web.post().uri(SEND_CODE).bodyValue(Map.of("email", "visitor@example.com"))
+            .exchange().expectStatus().isOk();
+        var captor = org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(mailNotifier).sendVerifyCode(org.mockito.ArgumentMatchers.eq("visitor@example.com"),
+            captor.capture());
+        var body = new java.util.HashMap<>(validBody());
+        body.put("emailCode", captor.getValue());
+        web.post().uri(SUBMIT).bodyValue(body).exchange().expectStatus().isBadRequest();
+        verify(client, never()).create(any(run.halo.signature.Submission.class));
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> emailCodes() {
+        var field = org.springframework.util.ReflectionUtils.findField(
+            SubmissionPublicEndpoint.class, "emailCodes");
+        field.setAccessible(true);
+        return (Map<String, Object>) org.springframework.util.ReflectionUtils
+            .getField(field, endpoint);
+    }
+
+    private java.lang.reflect.Field bucketField(String name) throws Exception {
+        var field = emailCodes().get("visitor@example.com").getClass().getDeclaredField(name);
+        field.setAccessible(true);
+        return field;
+    }
+
+    private void expireCooldown() throws Exception {
+        bucketField("lastIssuedAt").setLong(emailCodes().get("visitor@example.com"),
+            System.currentTimeMillis() - 120_000L);
     }
 
     private static SubmissionMailNotifier.SubmissionConfig config(boolean email, boolean web) {

@@ -146,6 +146,20 @@ class SubmissionMcpToolProviderTest {
         verify(mailNotifier, never()).notifyAcceptedAsync(any(), any());
     }
 
+    @Test
+    @DisplayName("HALO-259：MCP summary/detail 默认脱敏，manage 角色返回完整联系方式")
+    void mcpContactRedactionMatchesUi() {
+        var submission = submission("sub-mcp", "PENDING");
+        assertThat(SubmissionMcpToolProvider.summary(submission).get("contact"))
+            .isEqualTo("v***@example.com");
+        assertThat(SubmissionMcpToolProvider.detail(submission).get("contact"))
+            .isEqualTo("v***@example.com");
+        assertThat(SubmissionMcpToolProvider.summary(submission, true).get("contact"))
+            .isEqualTo("visitor@example.com");
+        assertThat(SubmissionMcpToolProvider.detail(submission, true).get("contact"))
+            .isEqualTo("visitor@example.com");
+    }
+
     private static Submission submission(String name, String status) {
         var metadata = new Metadata();
         metadata.setName(name);

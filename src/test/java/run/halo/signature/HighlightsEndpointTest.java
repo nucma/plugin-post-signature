@@ -57,9 +57,16 @@ class HighlightsEndpointTest {
         var spec = new run.halo.app.core.extension.content.Post.PostSpec();
         spec.setPublish(true);
         spec.setDeleted(false);
+        spec.setReleaseSnapshot("release-snap");
         post.setSpec(spec);
         when(client.fetch(eq(run.halo.app.core.extension.content.Post.class), anyString()))
             .thenReturn(Mono.just(post));
+        var snapshot = new run.halo.app.core.extension.content.Snapshot();
+        var snapSpec = new run.halo.app.core.extension.content.Snapshot.SnapShotSpec();
+        snapSpec.setRawPatch("x".repeat(10000));
+        snapshot.setSpec(snapSpec);
+        when(client.fetch(eq(run.halo.app.core.extension.content.Snapshot.class), anyString()))
+            .thenReturn(Mono.just(snapshot));
     }
 
     /* ---------- L1：find-or-create 幂等 ---------- */
@@ -87,7 +94,7 @@ class HighlightsEndpointTest {
         verify(client, times(1)).create(any(Highlight.class));
         verify(client, times(1)).update(any());
         // 复用的是已有记录：签名加在对手创建的记录上，计数没有分裂
-        assertThat(existing.getSpec().getSigners()).containsOnly("sign-1");
+        assertThat(existing.getSpec().getSigners()).containsOnly(signOf("sign-1"));
     }
 
     @Test
@@ -199,7 +206,7 @@ class HighlightsEndpointTest {
         var spec = created.get().getSpec();
         assertThat(spec.getPostName()).isEqualTo("post-1");
         assertThat(spec.getText()).isEqualTo("新文本");
-        assertThat(spec.getSigners()).containsOnly("sign-1");
+        assertThat(spec.getSigners()).containsOnly(signOf("sign-1"));
         assertThat(spec.getCreatedAt()).isNotBlank();
     }
 
@@ -223,7 +230,7 @@ class HighlightsEndpointTest {
         assertThat(response.statusCode().value()).isEqualTo(200);
         verify(client, times(3)).update(any());
         verify(client, never()).create(any(Highlight.class));
-        assertThat(record.getSpec().getSigners()).contains("sign-1");
+        assertThat(record.getSpec().getSigners()).contains(signOf("sign-1"));
     }
 
     @Test
@@ -266,7 +273,7 @@ class HighlightsEndpointTest {
         assertThat(response.statusCode().value()).isEqualTo(200);
         verify(client, times(1)).create(any(Highlight.class));
         assertThat(created.get().getMetadata().getName()).matches("hl-[0-9a-f]{40}");
-        assertThat(created.get().getSpec().getSigners()).containsOnly("sign-1");
+        assertThat(created.get().getSpec().getSigners()).containsOnly(signOf("sign-1"));
     }
 
     @Test
@@ -342,7 +349,7 @@ class HighlightsEndpointTest {
         var req = new HighlightsEndpoint.SubmitRequest();
         req.postName = "post-1";
         req.text = "一段很长的文本用来测试偏移越界";
-        req.sign = "sign-1";
+        req.sign = signOf("sign-1");
         req.start = 0;
         req.end = req.text.length();
         var response = endpoint.submitHighlight(
@@ -382,6 +389,91 @@ class HighlightsEndpointTest {
         assertThat(((HighlightsEndpoint.HighlightPage) pagedBody).total()).isEqualTo(1);
     }
 
+    @Test
+    @DisplayName("HALO-256/098/173：草稿/私密/不存在文章的划线 GET 一律 400，绝不吞错返回空数组")
+    void listRejectsUnpublishedPosts() {
+        var post = new run.halo.app.core.extension.content.Post();
+        var spec = new run.halo.app.core.extension.content.Post.PostSpec();
+        spec.setPublish(false);
+        post.setSpec(spec);
+        when(client.fetch(eq(run.halo.app.core.extension.content.Post.class), anyString()))
+            .thenReturn(Mono.just(post));
+
+        var response = endpoint.listHighlights(listRequest("postName=draft-post")).block();
+        assertThat(response).isNotNull();
+        assertThat(response.statusCode().value()).isEqualTo(400);
+        verify(client, never()).listBy(eq(Highlight.class), any(), any());
+
+        when(client.fetch(eq(run.halo.app.core.extension.content.Post.class), anyString()))
+            .thenReturn(Mono.empty());
+        var missing = endpoint.listHighlights(listRequest("postName=missing-post")).block();
+        assertThat(missing).isNotNull();
+        assertThat(missing.statusCode().value()).isEqualTo(400);
+        verify(client, never()).listBy(eq(Highlight.class), any(), any());
+    }
+
+    @Test
+    @DisplayName("HALO-269：正文上界只取 release 快照，缺失时 fail-closed")
+    void boundUsesReleaseSnapshotAndFailsClosed() {
+        var post = new run.halo.app.core.extension.content.Post();
+        var spec = new run.halo.app.core.extension.content.Post.PostSpec();
+        spec.setPublish(true);
+        spec.setHeadSnapshot("head-snap");
+        post.setSpec(spec);
+        when(client.fetch(eq(run.halo.app.core.extension.content.Post.class), anyString()))
+            .thenReturn(Mono.just(post));
+        when(client.fetch(eq(run.halo.app.core.extension.content.Snapshot.class), anyString()))
+            .thenReturn(Mono.empty());
+
+        var req = new HighlightsEndpoint.SubmitRequest();
+        req.postName = "post-1";
+        req.text = "短文本";
+        req.sign = signOf("sign-1");
+        req.start = 0;
+        req.end = req.text.length();
+        var response = endpoint.submitHighlight(
+            serverRequestOf(req, HighlightsEndpoint.SubmitRequest.class)).block();
+        assertThat(response).isNotNull();
+        assertThat(response.statusCode().value()).isEqualTo(400);
+        verify(client, never()).create(any(Highlight.class));
+    }
+
+    @Test
+    @DisplayName("HALO-111：短 sign 被拒绝，防猜签取消他人划线")
+    void shortSignIsRejected() {
+        var req = new HighlightsEndpoint.SubmitRequest();
+        req.postName = "post-1";
+        req.text = "文本";
+        req.sign = "a";
+        req.start = 0;
+        req.end = req.text.length();
+        var response = endpoint.submitHighlight(
+            serverRequestOf(req, HighlightsEndpoint.SubmitRequest.class)).block();
+        assertThat(response).isNotNull();
+        assertThat(response.statusCode().value()).isEqualTo(400);
+    }
+
+    @Test
+    @DisplayName("HALO-170：旧数组形状按页拉齐超过 200 条，不再静默截断")
+    void legacyArrayShapeFetchesBeyondFirstPage() {
+        var first = new java.util.ArrayList<Highlight>();
+        for (int i = 0; i < 200; i++) {
+            first.add(highlight("hl-" + i, "post-1", "文本" + i, "sign-1"));
+        }
+        var second = highlight("hl-200", "post-1", "文本200", "sign-1");
+        when(client.listBy(eq(Highlight.class), any(), any()))
+            .thenReturn(Mono.just(new run.halo.app.extension.ListResult<>(1, 500, 201, first)))
+            .thenReturn(Mono.just(new run.halo.app.extension.ListResult<>(2, 500, 201,
+                List.of(second))));
+
+        var response = endpoint.listHighlights(listRequest("postName=post-1")).block();
+        assertThat(response).isNotNull();
+        assertThat(response.headers().getFirst("X-Highlight-Total")).isEqualTo("201");
+        var body = ((org.springframework.web.reactive.function.server.EntityResponse<?>)
+            response).entity();
+        assertThat((List<?>) body).hasSize(201);
+    }
+
     private static ServerRequest listRequest(String query) {
         var uri = java.net.URI.create("http://localhost/highlights?" + query);
         var request = mock(ServerRequest.class);
@@ -401,11 +493,16 @@ class HighlightsEndpointTest {
 
     /* ---------- 测试夹具 ---------- */
 
+    private static String signOf(String sign) {
+        return sign.length() >= 22 ? sign
+            : sign + "0123456789abcdef0123456789abcdef";
+    }
+
     private static ServerRequest submitRequest(String postName, String text, String sign) {
         var req = new HighlightsEndpoint.SubmitRequest();
         req.postName = postName;
         req.text = text;
-        req.sign = sign;
+        req.sign = signOf(sign);
         req.start = 1;
         req.end = 1 + text.length();
         return serverRequestOf(req, HighlightsEndpoint.SubmitRequest.class);

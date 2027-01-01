@@ -56,7 +56,8 @@ public class PostSignaturePlugin extends BasePlugin {
             indexSpecs.add(IndexSpecs.<Highlight, String>single("spec.text", String.class)
                 .indexFunc(highlight -> highlight.getSpec() == null
                     ? null : trimToNull(highlight.getSpec().getText())));
-            // 分页排序字段 spec.start 建索引；历史记录 start=null 统一归 0，排序稳定（HALO-227）
+            // 分页排序字段 spec.start 建索引；历史记录 start=null 统一归 0，排序稳定（HALO-227）。
+            // 排序次级字段 metadata.name 由 Halo 核心对所有 Scheme 默认建索引，无需重复注册。
             indexSpecs.add(IndexSpecs.<Highlight, Integer>single("spec.start", Integer.class)
                 .indexFunc(highlight -> highlight.getSpec() == null
                     || highlight.getSpec().getStart() == null
@@ -90,6 +91,7 @@ public class PostSignaturePlugin extends BasePlugin {
             previousMaintenance.dispose();
         }
         maintenanceTask = reactor.core.publisher.Mono.whenDelayError(
+                mailNotifier.migrateLegacyDefaultEmails(),
                 mailNotifier.cleanupLegacyReviewTokens(),
                 mailNotifier.cleanupStaleSubscriptions())
             .subscribeOn(Schedulers.boundedElastic())
@@ -117,6 +119,8 @@ public class PostSignaturePlugin extends BasePlugin {
         if (maintenance != null && !maintenance.isDisposed()) {
             maintenance.dispose();
         }
+        // 维护任务已派发的写操作也要在停插件时立即停止（HALO-271）
+        mailNotifier.stop();
         schemeManager.unregister(Scheme.buildFromType(Highlight.class));
         schemeManager.unregister(Scheme.buildFromType(Submission.class));
     }

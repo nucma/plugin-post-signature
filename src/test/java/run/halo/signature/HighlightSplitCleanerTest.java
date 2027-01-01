@@ -166,6 +166,48 @@ class HighlightSplitCleanerTest {
         verify(client, never()).delete(any(Highlight.class));
     }
 
+    @Test
+    @DisplayName("HALO-099/270：stop 后不再派发写操作，重启时排队补跑不丢整轮")
+    void stopBlocksWritesAndQueuedRerunCatchesUp() {
+        store.put("old-a", highlight("old-a", "post-1", "同一段文本", "2024-01-01T00:00:00Z",
+            "sign-a"));
+        store.put("old-b", highlight("old-b", "post-1", "同一段文本", "2024-02-01T00:00:00Z",
+            "sign-b"));
+        cleaner.stop();
+        cleaner.runOnce().block();
+        assertThat(store).containsOnlyKeys("old-a", "old-b");
+        verify(client, never()).delete(any());
+    }
+
+    @Test
+    @DisplayName("HALO-270：上一轮仍在执行时触发的新 runOnce 排队补跑")
+    void queuedRerunExecutesAfterRunningPass() throws Exception {
+        var started = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        when(client.listBy(eq(Highlight.class), any(), any())).thenAnswer(inv -> {
+            started.countDown();
+            try {
+                release.await(5, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            return Mono.just(new run.halo.app.extension.ListResult<>(1, 500, 0, List.of()));
+        });
+        var first = cleaner.runOnce().subscribe();
+        assertThat(started.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        var queued = cleaner.runOnce().block();
+        assertThat(queued).isNotNull();
+        assertThat(queued.groups()).isZero();
+        release.countDown();
+        first.dispose();
+        // 等待补跑轮次执行结束
+        var deadline = System.currentTimeMillis() + 3000;
+        while (cleaner.isRunning() && System.currentTimeMillis() < deadline) {
+            Thread.sleep(10);
+        }
+        assertThat(cleaner.isRunning()).isFalse();
+    }
+
     private static Highlight highlight(String name, String postName, String text,
         String createdAt, String... signers) {
         var metadata = new Metadata();

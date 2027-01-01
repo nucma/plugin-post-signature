@@ -84,6 +84,15 @@ export async function rejectSubmission(
   return data as Submission;
 }
 
+/** 重发新投稿通知并签发新审核链接（HALO-168）。 */
+export async function resendReviewMail(name: string): Promise<void> {
+  await axiosInstance.post(
+    `${BASE_URL}/${name}/resend-review`,
+    {},
+    { headers: { "Content-Type": "application/json" } }
+  );
+}
+
 /**
  * 采纳投稿：生成文章草稿并回填关联（spec.postName），通知投稿人。
  */

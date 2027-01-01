@@ -6,7 +6,7 @@ plugins {
 }
 
 group 'run.halo.signature'
-version '0.0.22'
+version '0.0.23'
 
 repositories {
     maven { url 'https://maven.aliyun.com/repository/public' }
@@ -71,7 +71,8 @@ tasks.named('processResources') {
 
 def frontendNeeded = { ->
     gradle.taskGraph.allTasks.any { task ->
-        task.name in ['build', 'assemble', 'jar', 'check']
+        // 直接调用 buildFrontend / installDepsForUI 时也必须真正执行，不能静默 no-op（HALO-264）
+        task.name in ['build', 'assemble', 'jar', 'check', 'buildFrontend', 'installDepsForUI']
     }
 }
 tasks.named('installDepsForUI') {
@@ -81,23 +82,30 @@ tasks.named('buildFrontend') {
     onlyIf { frontendNeeded() }
 }
 
-// check 时校验 UI 产物新鲜度与输出目录，避免「check 通过但 UI 缺失/过期」的假绿（HALO-232）
+// check 时校验 UI 产物新鲜度与输出目录，避免「check 通过但 UI 缺失/过期」的假绿（HALO-232/264）
 tasks.register('verifyUiArtifact') {
     group = 'verification'
     description = 'Verify console UI output exists under resources/ui and is newer than sources'
+    // 明确排序依赖：verify 前必跑 buildFrontend，check 不再可能出现假红/假绿（HALO-264）
+    dependsOn('buildFrontend')
     doLast {
-        def manifest = file('src/main/resources/ui/ui-plugin.json')
+        def outputDir = file('src/main/resources/ui')
+        def manifest = new File(outputDir, 'ui-plugin.json')
         if (!manifest.exists()) {
             throw new GradleException('UI 产物缺失：src/main/resources/ui/ui-plugin.json，请先运行 ./gradlew buildFrontend')
         }
-        def sources = fileTree('ui/src') { include '**/*' }
-        sources.files.each { src ->
-            if (src.lastModified() > manifest.lastModified()) {
+        // 除 manifest 外还要求主入口资源存在，避免只拷了空壳目录就通过校验（HALO-232）
+        def assets = fileTree(outputDir) { include 'main.*.js', 'style.*.css', 'chunks/**' }
+        if (assets.files.isEmpty()) {
+            throw new GradleException('UI 产物不完整：src/main/resources/ui 下缺少 main.*.js / style.*.css / chunks')
+        }
+        def watched = [file('ui/package.json'), file('ui/pnpm-lock.yaml'),
+                       file('ui/rsbuild.config.mjs'), file('ui/tsconfig.json')]
+        watched.addAll(fileTree('ui/src').files)
+        watched.each { src ->
+            if (src.exists() && src.lastModified() > manifest.lastModified()) {
                 throw new GradleException("UI 产物过期：${src.relativePath} 晚于 ${manifest.relativePath}，请重新构建前端")
             }
-        }
-        if (file('ui/rsbuild.config.mjs').lastModified() > manifest.lastModified()) {
-            throw new GradleException('UI 构建配置已变更，请重新构建前端')
         }
     }
 }
