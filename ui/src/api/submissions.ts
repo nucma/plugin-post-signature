@@ -6,20 +6,23 @@ const BASE_URL = "/apis/signature.plugin.halo.run/v1alpha1/submissions";
 export interface SubmissionQuery {
   page: number;
   size: number;
+  status?: string;
 }
 
 /**
- * 分页查询投稿列表（全部状态）。
+ * 分页查询投稿列表；status 走服务端 fieldSelector 真筛选，total 随之变化（HALO-101）。
  */
 export async function listSubmissions(
   query: SubmissionQuery
 ): Promise<SubmissionList> {
-  const { data } = await axiosInstance.get(BASE_URL, {
-    params: {
-      page: query.page - 1, // Halo 分页从 0 开始
-      size: query.size,
-    },
-  });
+  const params: Record<string, string | number> = {
+    page: query.page - 1, // Halo 分页从 0 开始
+    size: query.size,
+  };
+  if (query.status) {
+    params.fieldSelector = `spec.status=${query.status}`;
+  }
+  const { data } = await axiosInstance.get(BASE_URL, { params });
   return data as SubmissionList;
 }
 

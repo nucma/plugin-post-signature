@@ -7,13 +7,13 @@ spec:
     - group: submission
       label: 投稿
       formSchema:
-        - $formkit: email
+        - $formkit: text
           name: receiveEmail
           key: receiveEmail
           label: 收稿邮箱
           help: 有新投稿时通知发到该邮箱；多个用英文逗号分隔。留空则不发站长通知邮件，请填写本站邮箱
           value: ''
-        - $formkit: email
+        - $formkit: text
           name: adminEmail
           key: adminEmail
           label: 管理员抄送邮箱
@@ -56,5 +56,6 @@ spec:
 # Halo 启动插件时，扩展加载器与 PluginReconciler 会同时初始化这个 ConfigMap，
 # 谁后写谁拿到 OptimisticLockingFailureException（version '0'），插件随即被置 FAILED，
 # 且开关切一次仍会复现。默认值由上面的 Setting formSchema.value + 代码兜底提供：
-# 未保存过设置时 ConfigMap 里没有 submission 分组，fetch 返回空，
-# SubmissionMailNotifier 用 defaultIfEmpty(support@nucma.cn) / notifySubmitter=true 兜底。
+# 未保存过设置时 ConfigMap 里没有 submission 分组，fetch 返回空；
+# 公开接口与邮件通知按 fail-closed 处理（关闭在线投稿/邮件投稿/通知），
+# 存量 ConfigMap 里历史遗留的 support@nucma.cn / admin@nucma.cn 读取时会被忽略。

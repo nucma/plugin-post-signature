@@ -91,7 +91,6 @@ spec:
     title: "投稿结果通知：稿件已采纳"
     rawBody: |
       恭喜！你的稿件「[(${title})]」已被采纳，编辑会在整理后排期发布，发布后可在网站文章列表看到。
-      去编辑草稿：[(${editUrl})]
       如有疑问，请直接回复本邮件。
     htmlBody: |
       <div style="max-width:640px;margin:0 auto;color:#172033;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Microsoft YaHei',sans-serif;line-height:1.7;">
@@ -102,7 +101,6 @@ spec:
           </div>
           <div style="padding:22px 24px;">
             <p style="margin:0 0 12px;">恭喜！你的稿件「<strong th:text="${title}"></strong>」已被采纳，编辑会在整理后排期发布，发布后可在网站文章列表看到。</p>
-            <p style="margin:20px 0 20px;"><a th:href="${editUrl}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:9px 16px;border-radius:6px;background:#16a34a;color:#fff;text-decoration:none;font-weight:600;">去编辑草稿</a></p>
             <p style="margin:0;color:#64748b;font-size:13px;">如有疑问，请直接回复本邮件。</p>
           </div>
         </div>
@@ -183,7 +181,7 @@ spec:
     reasonType: submission-verify-code
     language: default
   template:
-    title: "投稿邮箱验证码：[(${code})]"
+    title: "投稿邮箱验证码"
     rawBody: |
       你正在进行在线投稿，本次邮箱验证码为：[(${code})]，10 分钟内有效。
       如非本人操作，请忽略本邮件。

@@ -50,6 +50,8 @@ class HighlightSplitCleanerTest {
     void setUpStore() {
         when(client.listAll(eq(Highlight.class), any(ListOptions.class), any(Sort.class)))
             .thenAnswer(invocation -> Flux.fromIterable(store.values()));
+        when(client.listAllNames(eq(Highlight.class), any(ListOptions.class), any(Sort.class)))
+            .thenAnswer(invocation -> Flux.fromIterable(java.util.List.copyOf(store.keySet())));
         when(client.fetch(eq(Highlight.class), anyString()))
             .thenAnswer(invocation -> Mono.justOrEmpty(store.get(invocation.getArgument(1))));
         when(client.create(any(Highlight.class))).thenAnswer(invocation -> {

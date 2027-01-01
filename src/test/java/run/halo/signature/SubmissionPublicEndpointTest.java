@@ -92,7 +92,8 @@ class SubmissionPublicEndpointTest {
         web.get().uri(CHANNELS).exchange()
             .expectStatus().isOk()
             .expectBody()
-            .jsonPath("$.email").isEqualTo(true)
+            // 配置读取失败时全渠道 fail-closed（HALO-107/175）
+            .jsonPath("$.email").isEqualTo(false)
             .jsonPath("$.web").isEqualTo(false);
     }
 

@@ -53,8 +53,13 @@ class HighlightsEndpointTest {
 
     @org.junit.jupiter.api.BeforeEach
     void stubExistingPost() {
+        var post = new run.halo.app.core.extension.content.Post();
+        var spec = new run.halo.app.core.extension.content.Post.PostSpec();
+        spec.setPublish(true);
+        spec.setDeleted(false);
+        post.setSpec(spec);
         when(client.fetch(eq(run.halo.app.core.extension.content.Post.class), anyString()))
-            .thenReturn(Mono.just(new run.halo.app.core.extension.content.Post()));
+            .thenReturn(Mono.just(post));
     }
 
     /* ---------- L1：find-or-create 幂等 ---------- */

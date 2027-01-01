@@ -69,11 +69,18 @@ public class HighlightSplitCleaner {
             log.info("划线去重任务已在执行，跳过本次触发");
             return Mono.just(CleanupResult.zero());
         }
-        return client.listAll(Highlight.class, new ListOptions(), Sort.unsorted())
-            .filter(HighlightSplitCleaner::mergeable)
-            // 按批分组处理，内存只保留当前一批的 key，不把全量划线一次性 collect 进内存
+        // 先快照名称再按名取实体（HALO-174）：清理过程中会删记录，直接用流式 listAll
+        // 与删除交错时 offset/游标可能漏项；名称列表体积小，先快照可保证不漏清。
+        return client.listAllNames(Highlight.class, new ListOptions(), Sort.unsorted())
             .buffer(CLEAN_BATCH_SIZE)
-            .concatMap(this::cleanBatch)
+            .concatMap(batch -> Flux.fromIterable(batch)
+                .concatMap(name -> client.fetch(Highlight.class, name)
+                    // 并发已被删掉的记录直接跳过
+                    .onErrorResume(error -> Mono.empty()))
+                .filter(HighlightSplitCleaner::mergeable)
+                .collectList()
+                .flatMap(loaded -> loaded.isEmpty() ? Mono.just(CleanupResult.zero())
+                    : cleanBatch(loaded)))
             .reduce(CleanupResult.zero(), CleanupResult::plus)
             .doOnSuccess(result -> {
                 if (!result.isNoop()) {
