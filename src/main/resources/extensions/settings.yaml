@@ -11,7 +11,7 @@ spec:
           name: receiveEmail
           key: receiveEmail
           label: 收稿邮箱
-          help: 有新投稿时通知发到该邮箱；多个用英文逗号分隔。留空则不发站长通知邮件，请填写本站邮箱
+          help: "有新投稿时通知发到该邮箱；多个用英文逗号分隔。留空则不发站长通知邮件，请填写本站邮箱。历史写死的 support@nucma.cn / admin@nucma.cn 已在启动时自动清理，不再作为缺省收件人；显式保存同名邮箱不会被误剔（HALO-092/175/317）"
           value: ''
         - $formkit: text
           name: adminEmail
@@ -35,13 +35,13 @@ spec:
           name: submitByWeb
           key: submitByWeb
           label: 网站投稿（在线表单）
-          help: 关闭后在投稿页隐藏在线表单，并拒绝接口提交；只留邮件投稿时用
+          help: "关闭后在投稿页隐藏在线表单，并拒绝接口提交；只留邮件投稿时用。在线投稿验证码每邮箱 60 秒冷却：冷却期内若已有有效验证码则静默不重发并同样返回已发送（避免因响应差异泄露该邮箱近期是否请求过），若无有效码则仍会真实发出新码（HALO-165/171）"
           value: true
         - $formkit: checkbox
           name: mailQuickReview
           key: mailQuickReview
           label: 邮件免登录审核
-          help: 开启后「新投稿」通知邮件里会多出「采纳 / 驳回」按钮，点开无需登录即可处理。邮件被转发就等于把审核权转出去，默认关闭；确认收稿邮箱只有编辑部在用再打开。回复地址（Reply-To）由站点 SMTP 通知器决定，不保证指向收稿邮箱，请勿直接回复邮件审核（HALO-176）
+          help: "开启后「新投稿」通知邮件里会多出「采纳 / 驳回」按钮，点开无需登录即可处理。邮件被转发就等于把审核权转出去，默认关闭；确认收稿邮箱只有编辑部在用再打开。Halo 2.27 核心 EmailSenderHelperImpl 仅设置 From 为站点 SMTP 发件人、不设置 Reply-To，因此回复不会自动回到收稿邮箱，请勿直接回复邮件审核（HALO-176）。快捷审核开关状态与令牌纪元号持久化在 ConfigMap，关→开、重启、多实例均使旧审核链接失效（HALO-095/308）"
           value: false
         - $formkit: number
           name: mailQuickReviewTtlHours

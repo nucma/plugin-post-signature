@@ -47,6 +47,9 @@ public class SubmissionMcpToolProvider implements McpToolProvider {
 
     static final String VIEW_ROLE = "role-template-signature-submission-view";
     static final String MANAGE_ROLE = "role-template-signature-submission-manage";
+    /** Halo 2.27 超级管理员角色名；与 SubmissionViewEndpoint 同口径（HALO-259/306）。 */
+    static final String SUPER_ROLE = "super-role";
+    static final String ADMIN_ROLE = "admin";
 
     static final List<String> STATUSES = List.of("PENDING", "APPROVED", "REJECTED", "DONE");
 
@@ -74,27 +77,36 @@ public class SubmissionMcpToolProvider implements McpToolProvider {
     // ---------- 权限 ----------
 
     Mono<Boolean> canView() {
-        return hasRole(VIEW_ROLE);
+        return hasAnyRole(VIEW_ROLE, MANAGE_ROLE, SUPER_ROLE, ADMIN_ROLE);
     }
 
     Mono<Boolean> canManage() {
-        return hasRole(MANAGE_ROLE);
+        return hasAnyRole(MANAGE_ROLE, SUPER_ROLE, ADMIN_ROLE);
     }
 
     Mono<Boolean> hasRole(String role) {
+        return hasAnyRole(role);
+    }
+
+    /** 角色查询异常一律按拒绝处理，并返回结构化 FORBIDDEN（HALO-259/306）。 */
+    private Mono<Boolean> hasAnyRole(String... roles) {
+        var required = java.util.Set.of(roles);
         return currentUsername()
             .flatMap(username -> roleService.getRolesByUsername(username)
                 .collect(Collectors.toSet()))
-            .flatMap(roleNames -> roleService.contains(roleNames, java.util.Set.of(role)))
-            .defaultIfEmpty(false);
+            .flatMap(roleNames -> roleService.contains(roleNames, required))
+            .defaultIfEmpty(false)
+            .onErrorReturn(false);
     }
 
     Mono<String> currentUsername() {
         return ReactiveSecurityContextHolder.getContext()
             .map(SecurityContext::getAuthentication)
             .filter(Authentication::isAuthenticated)
+            .filter(auth -> !(auth instanceof org.springframework.security.authentication
+                .AnonymousAuthenticationToken))
             .map(Authentication::getName)
-            .filter(name -> !name.isBlank());
+            .filter(name -> !name.isBlank() && !"anonymousUser".equalsIgnoreCase(name));
     }
 
     Mono<McpToolResult> execute(McpToolInvocation invocation, Mono<Boolean> permitted,
@@ -293,7 +305,8 @@ public class SubmissionMcpToolProvider implements McpToolProvider {
         var spec = submission.getSpec();
         var contact = spec == null ? null : spec.getContact();
         Map<String, Object> content = new LinkedHashMap<>();
-        content.put("name", submission.getMetadata().getName());
+        content.put("name", submission == null || submission.getMetadata() == null
+            ? null : submission.getMetadata().getName());
         content.put("title", spec == null ? null : spec.getTitle());
         content.put("author", spec == null ? null : spec.getAuthor());
         content.put("contact", fullContact ? contact : SubmissionViewEndpoint.maskContact(contact));
@@ -302,7 +315,8 @@ public class SubmissionMcpToolProvider implements McpToolProvider {
         content.put("url", spec == null ? null : spec.getUrl());
         content.put("status", spec == null ? null : spec.getStatus());
         content.put("postName", spec == null ? null : spec.getPostName());
-        content.put("createdAt", submission.getMetadata().getCreationTimestamp());
+        content.put("createdAt", submission == null || submission.getMetadata() == null
+            ? null : submission.getMetadata().getCreationTimestamp());
         return content;
     }
 
@@ -338,7 +352,14 @@ public class SubmissionMcpToolProvider implements McpToolProvider {
                 "Submission not found: " + name)))
             .flatMap(submission -> {
                 var spec = submission.getSpec();
-                if (spec == null || !"PENDING".equals(spec.getStatus())) {
+                // reject 口径与后台一致：租约内 APPROVING 拒绝，租约过期允许驳回并清租约（HALO-163）
+                if ("APPROVING".equals(spec == null ? null : spec.getStatus())) {
+                    if (!SubmissionAcceptService.isApprovingLeaseExpired(submission)) {
+                        return Mono.error(() -> new McpToolException("CONFLICT",
+                            "This submission is being accepted right now. Try again later."));
+                    }
+                    SubmissionAcceptService.clearApprovingLease(submission);
+                } else if (spec == null || !"PENDING".equals(spec.getStatus())) {
                     return Mono.error(() -> new McpToolException("INVALID_ARGUMENT",
                         "Only PENDING submissions can be rejected."));
                 }
@@ -354,7 +375,8 @@ public class SubmissionMcpToolProvider implements McpToolProvider {
             .map(updated -> McpToolResult.success(
                 Map.<String, Object>of("name", updated.getMetadata().getName(),
                     "status", "REJECTED"),
-                "Submission rejected"));
+                "Submission rejected"))
+            .transformDeferred(mono -> structuredErrors(mono, "reject_submission"));
     }
 
     Mono<McpToolResult> doAccept(Map<String, Object> args) {
@@ -393,10 +415,12 @@ public class SubmissionMcpToolProvider implements McpToolProvider {
                     return Mono.error(() -> new McpToolException("INVALID_ARGUMENT",
                         "Submission has no spec."));
                 }
-                if ("APPROVING".equals(spec.getStatus())
-                    && !SubmissionAcceptService.isApprovingLeaseExpired(submission)) {
-                    return Mono.error(() -> new McpToolException("INVALID_ARGUMENT",
-                        "This submission is being accepted right now. Try again later."));
+                if ("APPROVING".equals(spec.getStatus())) {
+                    if (!SubmissionAcceptService.isApprovingLeaseExpired(submission)) {
+                        return Mono.error(() -> new McpToolException("CONFLICT",
+                            "This submission is being accepted right now. Try again later."));
+                    }
+                    SubmissionAcceptService.clearApprovingLease(submission);
                 }
                 if ("REJECTED".equals(spec.getStatus())) {
                     return Mono.error(() -> new McpToolException("INVALID_ARGUMENT",
@@ -416,7 +440,8 @@ public class SubmissionMcpToolProvider implements McpToolProvider {
             .map(updated -> McpToolResult.success(
                 Map.<String, Object>of("name", updated.getMetadata().getName(),
                     "status", "DONE"),
-                "Submission marked as handled"));
+                "Submission marked as handled"))
+            .transformDeferred(mono -> structuredErrors(mono, "mark_submission_done"));
     }
 
     Mono<McpToolResult> doPending(Map<String, Object> args) {
@@ -430,10 +455,12 @@ public class SubmissionMcpToolProvider implements McpToolProvider {
                     return Mono.error(() -> new McpToolException("INVALID_ARGUMENT",
                         "Submission has no spec."));
                 }
-                if ("APPROVING".equals(spec.getStatus())
-                    && !SubmissionAcceptService.isApprovingLeaseExpired(submission)) {
-                    return Mono.error(() -> new McpToolException("INVALID_ARGUMENT",
-                        "This submission is being accepted right now. Try again later."));
+                if ("APPROVING".equals(spec.getStatus())) {
+                    if (!SubmissionAcceptService.isApprovingLeaseExpired(submission)) {
+                        return Mono.error(() -> new McpToolException("CONFLICT",
+                            "This submission is being accepted right now. Try again later."));
+                    }
+                    SubmissionAcceptService.clearApprovingLease(submission);
                 }
                 spec.setStatus("PENDING");
                 // 恢复待处理时旧审核令牌作废；本动作按设计不发任何通知。
@@ -443,7 +470,21 @@ public class SubmissionMcpToolProvider implements McpToolProvider {
             .map(updated -> McpToolResult.success(
                 Map.<String, Object>of("name", updated.getMetadata().getName(),
                     "status", "PENDING"),
-                "Submission restored to pending"));
+                "Submission restored to pending"))
+            .transformDeferred(mono -> structuredErrors(mono, "restore_submission_pending"));
+    }
+
+    /** MCP reject/done/pending 统一结构化错误返回，不让底层异常泄漏为传输层错误（HALO-177）。 */
+    private static Mono<McpToolResult> structuredErrors(Mono<McpToolResult> mono, String tool) {
+        return mono
+            .onErrorResume(McpToolException.class, error ->
+                Mono.just(McpToolResult.error(error.code(), error.getMessage())))
+            .onErrorResume(error -> {
+                org.slf4j.LoggerFactory.getLogger(SubmissionMcpToolProvider.class)
+                    .error("MCP {} 系统异常", tool, error);
+                return Mono.just(McpToolResult.error("INTERNAL_ERROR",
+                    tool + " 失败，服务端处理异常，请稍后重试"));
+            });
     }
 
     private Mono<McpToolResult> doSendTestMail() {

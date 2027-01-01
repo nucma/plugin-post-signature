@@ -61,10 +61,12 @@ class SubmissionMcpToolProviderTest {
         when(client.fetch(Submission.class, "sub-2"))
             .thenReturn(Mono.just(submission("sub-2", "APPROVED")));
 
-        var error = provider.doReject(Map.of("name", "sub-2")).onErrorResume(e -> Mono.empty())
-            .block();
+        // HALO-177：结构化错误结果而非传输层异常
+        var error = provider.doReject(Map.of("name", "sub-2")).block();
 
-        assertThat(error).isNull();
+        assertThat(error).isNotNull();
+        assertThat(error.error()).isTrue();
+        assertThat(error.structuredContent().toString()).contains("INVALID_ARGUMENT");
         verify(mailNotifier, never()).notifyRejectedAsync(any(), any());
         verify(client, never()).update(any());
     }
@@ -121,10 +123,11 @@ class SubmissionMcpToolProviderTest {
         when(client.fetch(Submission.class, "sub-6"))
             .thenReturn(Mono.just(submission("sub-6", "REJECTED")));
 
-        var error = provider.doDone(Map.of("name", "sub-6")).onErrorResume(e -> Mono.empty())
-            .block();
+        var error = provider.doDone(Map.of("name", "sub-6")).block();
 
-        assertThat(error).isNull();
+        assertThat(error).isNotNull();
+        assertThat(error.error()).isTrue();
+        assertThat(error.structuredContent().toString()).contains("INVALID_ARGUMENT");
         verify(mailNotifier, never()).notifyDoneAsync(any());
         verify(client, never()).update(any());
     }

@@ -6,7 +6,7 @@ plugins {
 }
 
 group 'run.halo.signature'
-version '0.0.23'
+version '0.0.24'
 
 repositories {
     maven { url 'https://maven.aliyun.com/repository/public' }
@@ -61,18 +61,27 @@ tasks.register('buildFrontend', PnpmTask) {
 }
 
 // 控制台前端必须先构建完成，否则打进 jar 的是上一版界面；
-// 但只跑后端测试（./gradlew test）时不触发 pnpm install/build（HALO-109）。
-// 按 Gradle 任务图判定，而不是猜 startParameter.taskNames 的缩写（HALO-232）。
+// 但只跑后端测试（./gradlew test）时不触发 pnpm install/build（HALO-109/232/314）。
+// 用「请求的任务名」判定而非任务图存在性：processResources dependsOn buildFrontend 会让
+// buildFrontend 恒在任务图里，任务图判定会把 test 也拖进 pnpm install/build。
 tasks.named('processResources') {
     dependsOn('buildFrontend')
     // 旧目录 console 的生成物绝不进包，避免拷贝陈旧/缺失产物（HALO-108/232）
     exclude('console/**')
 }
 
+def frontendRequestedNames = ['build', 'assemble', 'jar', 'check', 'buildFrontend',
+                              'installDepsForUI', 'verifyUiArtifact']
 def frontendNeeded = { ->
-    gradle.taskGraph.allTasks.any { task ->
-        // 直接调用 buildFrontend / installDepsForUI 时也必须真正执行，不能静默 no-op（HALO-264）
-        task.name in ['build', 'assemble', 'jar', 'check', 'buildFrontend', 'installDepsForUI']
+    gradle.startParameter.taskNames.any { raw ->
+        def name = raw.startsWith(':') ? raw.substring(1) : raw
+        if (name.contains(':')) {
+            name = name.substring(name.lastIndexOf(':') + 1)
+        }
+        // 支持 Gradle 任务名缩写（如 bu -> build / buildFrontend）
+        frontendRequestedNames.any { target ->
+            target.startsWith(name) || name.startsWith(target)
+        }
     }
 }
 tasks.named('installDepsForUI') {
@@ -82,11 +91,10 @@ tasks.named('buildFrontend') {
     onlyIf { frontendNeeded() }
 }
 
-// check 时校验 UI 产物新鲜度与输出目录，避免「check 通过但 UI 缺失/过期」的假绿（HALO-232/264）
+// check 时逐项校验 UI 必备产物与新鲜度，避免「check 通过但 UI 缺失/过期」的假绿（HALO-232/264/314）
 tasks.register('verifyUiArtifact') {
     group = 'verification'
-    description = 'Verify console UI output exists under resources/ui and is newer than sources'
-    // 明确排序依赖：verify 前必跑 buildFrontend，check 不再可能出现假红/假绿（HALO-264）
+    description = 'Verify required UI artifacts exist under resources/ui and are newer than sources'
     dependsOn('buildFrontend')
     doLast {
         def outputDir = file('src/main/resources/ui')
@@ -94,10 +102,16 @@ tasks.register('verifyUiArtifact') {
         if (!manifest.exists()) {
             throw new GradleException('UI 产物缺失：src/main/resources/ui/ui-plugin.json，请先运行 ./gradlew buildFrontend')
         }
-        // 除 manifest 外还要求主入口资源存在，避免只拷了空壳目录就通过校验（HALO-232）
-        def assets = fileTree(outputDir) { include 'main.*.js', 'style.*.css', 'chunks/**' }
-        if (assets.files.isEmpty()) {
-            throw new GradleException('UI 产物不完整：src/main/resources/ui 下缺少 main.*.js / style.*.css / chunks')
+        // 逐项必备校验，不再用 OR 任一存在即过（HALO-232）
+        def required = [
+            'main.*.js': fileTree(outputDir) { include 'main.*.js' }.files,
+            'style.*.css': fileTree(outputDir) { include 'style.*.css' }.files,
+            'chunks/**': fileTree(outputDir) { include 'chunks/**' }.files
+        ]
+        required.each { pattern, files ->
+            if (files.isEmpty()) {
+                throw new GradleException("UI 产物不完整：src/main/resources/ui 下缺少 ${pattern}")
+            }
         }
         def watched = [file('ui/package.json'), file('ui/pnpm-lock.yaml'),
                        file('ui/rsbuild.config.mjs'), file('ui/tsconfig.json')]

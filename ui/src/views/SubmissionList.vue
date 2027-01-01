@@ -164,7 +164,9 @@ async function resendReview(submission: Submission) {
     Toast.success("已重发通知邮件并签发新的审核链接");
   } catch (error) {
     console.error("重发审核邮件失败", error);
-    Toast.error("重发失败，请检查是否已配置收稿邮箱");
+    const response = (error as { response?: { data?: { detail?: string; message?: string } } })
+      ?.response?.data;
+    Toast.error(response?.detail || response?.message || "重发失败，请检查收稿邮箱与快捷审核开关");
   }
 }
 

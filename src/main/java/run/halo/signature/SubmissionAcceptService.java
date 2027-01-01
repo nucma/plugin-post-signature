@@ -13,6 +13,8 @@ import org.apache.commons.lang3.StringUtils;
 import org.springframework.lang.NonNull;
 import org.springframework.stereotype.Component;
 
+import lombok.extern.slf4j.Slf4j;
+
 import reactor.core.Disposable;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
@@ -45,6 +47,7 @@ import run.halo.app.extension.Ref;
  *
  * @since 0.0.6
  */
+@Slf4j
 @Component
 public class SubmissionAcceptService {
 
@@ -112,8 +115,9 @@ public class SubmissionAcceptService {
                         new java.util.concurrent.atomic.AtomicBoolean(false);
                     // 心跳刷新租约，避免慢采纳期间被并发第二路当成崩溃残留（HALO-094/229）
                     var heartbeat = startLeaseHeartbeat(submissionName, claim.claimId());
-                    // 租约过期后重新抢占：先清理上次崩溃残留的、明确属于本投稿的孤儿草稿（HALO-094/229）
-                    return (claim.recovered() ? cleanupOrphansFor(submissionName) : Mono.<Void>empty())
+                    // 每次采纳（含普通重试）先对账清理明确属于本投稿的孤儿草稿与快照，
+                    // 不让撞名换后缀把旧孤儿永远留在库里（HALO-094/205/229/257）
+                    return cleanupOrphansFor(submissionName)
                         .then(Mono.defer(() -> availablePostName(baseName, 1)))
                         .switchIfEmpty(Mono.error(new IllegalArgumentException(
                             "同名文章过多，无法自动换名采纳，请先在后台清理同名草稿后重试")))
@@ -164,12 +168,14 @@ public class SubmissionAcceptService {
      */
     private Mono<String> resolveOwner(String operator) {
         var candidate = StringUtils.trimToNull(operator);
-        if (candidate != null && !ReviewTokens.OPERATOR.equals(candidate)) {
-            return enabledAdmin(candidate)
-                .switchIfEmpty(Mono.defer(this::firstAdminUser));
-        }
-        return enabledAdmin("admin")
-            .switchIfEmpty(Mono.defer(this::firstAdminUser));
+        var preferred = candidate != null && !ReviewTokens.OPERATOR.equals(candidate)
+            ? candidate : "admin";
+        return enabledAdmin(preferred)
+            .switchIfEmpty(Mono.defer(this::firstAdminUser))
+            // RoleService 故障与「没有合格管理员」是两种不同错误，不能一律报无角色（HALO-102）
+            .onErrorMap(error -> error instanceof IllegalArgumentException ? error
+                : new IllegalStateException("查询管理员角色失败，无法采纳投稿：" + error.getMessage(),
+                    error));
     }
 
     private Mono<String> enabledAdmin(String username) {
@@ -187,8 +193,7 @@ public class SubmissionAcceptService {
         return roleService.getRolesByUsername(username)
             .collect(Collectors.toSet())
             .flatMap(roles -> roleService.contains(roles, ADMIN_ROLES))
-            .defaultIfEmpty(false)
-            .onErrorReturn(false);
+            .defaultIfEmpty(false);
     }
 
     private static boolean isEnabledUser(User user) {
@@ -201,7 +206,8 @@ public class SubmissionAcceptService {
     private Mono<String> firstAdminUser() {
         return client.listAll(User.class, new ListOptions(), Sort.by(Sort.Order.asc("metadata.name")))
             .filter(SubmissionAcceptService::isEnabledUser)
-            .flatMap(user -> hasAdminRole(user.getMetadata().getName())
+            // concatMap 保序：按 metadata.name 升序选第一个合格管理员，owner 确定一致（HALO-102）
+            .concatMap(user -> hasAdminRole(user.getMetadata().getName())
                 .filter(Boolean::booleanValue)
                 .map(ignored -> user.getMetadata().getName()))
             .next()
@@ -302,6 +308,16 @@ public class SubmissionAcceptService {
             && leaseExpired(submission, Instant.now());
     }
 
+    /** 过期放行 done/pending/reject 时清除 APPROVING 租约与 claim 注解，避免残留误导后续操作（HALO-163）。 */
+    public static void clearApprovingLease(Submission submission) {
+        if (submission == null || submission.getMetadata() == null
+            || submission.getMetadata().getAnnotations() == null) {
+            return;
+        }
+        submission.getMetadata().getAnnotations().remove(APPROVING_AT_ANNO);
+        submission.getMetadata().getAnnotations().remove(APPROVING_CLAIM_ANNO);
+    }
+
     /** 采纳期间定期刷新租约时间戳，避免长采纳被第二路抢占/清孤儿（HALO-094/229）。 */
     private Disposable startLeaseHeartbeat(String submissionName, String claimId) {
         return Flux.interval(LEASE_HEARTBEAT)
@@ -314,7 +330,13 @@ public class SubmissionAcceptService {
                     touchApproving(latest, claimId);
                     return client.update(latest).then();
                 })
-                .onErrorResume(error -> Mono.empty()))
+                // 心跳失败必须留日志（HALO-094/163/316）；乐观锁冲突通常是与 markApproved
+                // 落状态并发——markApproved 会清 claim 注解，回滚按 claim 校验不会误删成功草稿。
+                .onErrorResume(error -> {
+                    log.warn("APPROVING 租约心跳刷新失败: submission={} claim={} err={}",
+                        submissionName, claimId, error.toString());
+                    return Mono.empty();
+                }))
             .subscribeOn(Schedulers.boundedElastic())
             .subscribe();
     }
@@ -348,28 +370,45 @@ public class SubmissionAcceptService {
                     .concatMap(attempt -> {
                         var candidate = attempt == 1 ? baseName : withSuffix(baseName, attempt);
                         return client.fetch(Post.class, candidate)
-                            .filter(post -> isUnpublishedOwnedDraft(post, submissionName, fingerprint))
+                            .filter(post -> isUnpublishedOwnedDraft(post, submissionName,
+                                fingerprint, spec.getTitle()))
                             .flatMap(post -> {
                                 var postSpec = post.getSpec();
                                 var claimId = post.getMetadata().getAnnotations()
                                     .get(CREATED_BY_CLAIM_ANNO);
                                 var rollback = Mono.<Void>empty();
-                                if (StringUtils.isNotBlank(postSpec.getHeadSnapshot())
-                                    && StringUtils.isBlank(claimId)) {
-                                    // 新版本快照自带 claim 归属；旧孤儿无 claim 时只按其自身引用清理
-                                    rollback = rollback.then(deleteQuietly(Snapshot.class,
-                                        postSpec.getHeadSnapshot()));
-                                }
-                                if (StringUtils.isNotBlank(postSpec.getBaseSnapshot())
-                                    && !postSpec.getBaseSnapshot().equals(postSpec.getHeadSnapshot())
-                                    && StringUtils.isBlank(claimId)) {
-                                    rollback = rollback.then(deleteQuietly(Snapshot.class,
-                                        postSpec.getBaseSnapshot()));
+                                if (StringUtils.isNotBlank(claimId)) {
+                                    // 带 claim 的孤儿快照按 claim 双校验删除（HALO-094/257/316）
+                                    if (StringUtils.isNotBlank(postSpec.getHeadSnapshot())) {
+                                        rollback = rollback.then(deleteQuietlyIfClaim(Snapshot.class,
+                                            postSpec.getHeadSnapshot(), claimId));
+                                    }
+                                    if (StringUtils.isNotBlank(postSpec.getBaseSnapshot())
+                                        && !postSpec.getBaseSnapshot()
+                                            .equals(postSpec.getHeadSnapshot())) {
+                                        rollback = rollback.then(deleteQuietlyIfClaim(Snapshot.class,
+                                            postSpec.getBaseSnapshot(), claimId));
+                                    }
+                                } else {
+                                    // 旧孤儿无 claim：按快照 subjectRef 归属校验删除
+                                    if (StringUtils.isNotBlank(postSpec.getHeadSnapshot())) {
+                                        rollback = rollback.then(deleteQuietlyOwnedSnapshot(
+                                            postSpec.getHeadSnapshot(), candidate));
+                                    }
+                                    if (StringUtils.isNotBlank(postSpec.getBaseSnapshot())
+                                        && !postSpec.getBaseSnapshot()
+                                            .equals(postSpec.getHeadSnapshot())) {
+                                        rollback = rollback.then(deleteQuietlyOwnedSnapshot(
+                                            postSpec.getBaseSnapshot(), candidate));
+                                    }
                                 }
                                 return rollback.then(claimId == null
                                     ? deleteQuietly(Post.class, candidate)
                                     : deleteQuietlyIfClaim(Post.class, candidate, claimId));
-                            });
+                            })
+                            // 草稿已不存在时仍对账确定性快照名，清理未关联的孤儿快照（HALO-094/257）
+                            .switchIfEmpty(Mono.defer(() ->
+                                deleteUnlinkedSnapshot(candidate)));
                     })
                     .then();
             })
@@ -377,14 +416,24 @@ public class SubmissionAcceptService {
     }
 
     private static boolean isUnpublishedOwnedDraft(Post post, String submissionName,
-        String fingerprint) {
+        String fingerprint, String currentTitle) {
         if (post == null || post.getMetadata() == null
             || post.getMetadata().getAnnotations() == null) {
             return false;
         }
         var annotations = post.getMetadata().getAnnotations();
-        if (!submissionName.equals(annotations.get(FROM_SUBMISSION_ANNO))
-            || !fingerprint.equals(annotations.get(SUBMISSION_FINGERPRINT_ANNO))) {
+        if (!submissionName.equals(annotations.get(FROM_SUBMISSION_ANNO))) {
+            return false;
+        }
+        var storedFingerprint = annotations.get(SUBMISSION_FINGERPRINT_ANNO);
+        if (StringUtils.isNotBlank(storedFingerprint)) {
+            // 人工改标题/正文会改变指纹，孤儿清理绝不删除（HALO-257）
+            if (!fingerprint.equals(storedFingerprint)) {
+                return false;
+            }
+        } else if (currentTitle != null && !currentTitle.equals(post.getSpec() == null
+            ? null : post.getSpec().getTitle())) {
+            // 无指纹旧孤儿：仅当标题仍与当前投稿一致且未被人工改写时允许清理（HALO-205/257）
             return false;
         }
         var spec = post.getSpec();
@@ -396,6 +445,34 @@ public class SubmissionAcceptService {
         return StringUtils.isBlank(spec.getHeadSnapshot())
             || StringUtils.isBlank(spec.getBaseSnapshot())
             || spec.getHeadSnapshot().equals(spec.getBaseSnapshot());
+    }
+
+    /** 按确定性文章名派生快照名，使未关联快照也能按名对账清理，无需全表扫描。 */
+    static String deterministicSnapshotName(String postName) {
+        try {
+            var digest = MessageDigest.getInstance("SHA-256");
+            digest.update(StringUtils.defaultString(postName).getBytes(StandardCharsets.UTF_8));
+            return "sub-snap-" + HexFormat.of().formatHex(digest.digest()).substring(0, 32);
+        } catch (Exception e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
+    }
+
+    /** 仅当快照的 subjectRef 确指向该草稿时才删，且经 client.delete 的 version 乐观锁保护。 */
+    private Mono<Void> deleteQuietlyOwnedSnapshot(String snapshotName, String postName) {
+        return client.fetch(Snapshot.class, snapshotName)
+            .filter(snapshot -> snapshot.getSpec() != null
+                && snapshot.getSpec().getSubjectRef() != null
+                && postName.equals(snapshot.getSpec().getSubjectRef().getName()))
+            .flatMap(client::delete)
+            .onErrorResume(error -> Mono.empty())
+            .then();
+    }
+
+    private Mono<Void> deleteUnlinkedSnapshot(String candidatePostName) {
+        // 草稿已不存在时，按确定性名对账仍指向该草稿名的未关联快照（HALO-094/257）
+        return deleteQuietlyOwnedSnapshot(deterministicSnapshotName(candidatePostName),
+            candidatePostName);
     }
 
     static String fingerprintOf(String title, String content) {
@@ -438,9 +515,16 @@ public class SubmissionAcceptService {
         return name.length() > 63 ? name.substring(0, 63).replaceAll("-+$", "") : name;
     }
 
+    /**
+     * 删除 freshly fetched 实体：Halo 2.27.1 ReactiveExtensionClientImpl.delete(E) 会以
+     * entity.metadata.version 调用 store.update(name, version, data)，即删除自带乐观锁版本校验；
+     * 取不到版本则绝不删，避免并发发布竞态下误删（HALO-257/258）。
+     */
     private <T extends run.halo.app.extension.Extension> Mono<Void> deleteQuietly(Class<T> type,
         String name) {
         return client.fetch(type, name)
+            .filter(entity -> entity.getMetadata() != null
+                && entity.getMetadata().getVersion() != null)
             .flatMap(client::delete)
             .onErrorResume(error -> Mono.empty())
             .then();
@@ -527,7 +611,10 @@ public class SubmissionAcceptService {
         postSpec.setAllowComment(true);
         postSpec.setVisible(Post.VisibleEnum.PUBLIC);
         postSpec.setPriority(0);
-        postSpec.setOwner(StringUtils.defaultIfBlank(operator, "admin"));
+        if (StringUtils.isBlank(operator)) {
+            throw new IllegalStateException("采纳操作者不能为空，无法写入文章 owner");
+        }
+        postSpec.setOwner(operator);
         post.setSpec(postSpec);
         return client.create(post);
     }
@@ -552,7 +639,8 @@ public class SubmissionAcceptService {
     private Mono<String> createBaseSnapshot(Post post, Submission submission, String claimId) {
         var snapshot = new Snapshot();
         var metadata = new Metadata();
-        metadata.setName(UUID.randomUUID().toString());
+        // 由确定性文章名派生快照名，未关联快照也能按名对账清理（HALO-094/257/316）
+        metadata.setName(deterministicSnapshotName(post.getMetadata().getName()));
         metadata.setCreationTimestamp(Instant.now());
         metadata.setAnnotations(java.util.Map.of(CREATED_BY_CLAIM_ANNO, claimId));
         snapshot.setMetadata(metadata);
@@ -562,8 +650,10 @@ public class SubmissionAcceptService {
         snapSpec.setRawType("html");
         snapSpec.setRawPatch(toParagraphHtml(submission.getSpec().getContent()));
         snapSpec.setContentPatch("");
-        snapSpec.setOwner(StringUtils.defaultIfBlank(
-            post.getSpec().getOwner(), "admin"));
+        if (StringUtils.isBlank(post.getSpec().getOwner())) {
+            throw new IllegalStateException("文章 owner 为空，无法写入快照 owner");
+        }
+        snapSpec.setOwner(post.getSpec().getOwner());
         snapSpec.setContributors(java.util.Set.of(snapSpec.getOwner()));
         snapSpec.setLastModifyTime(Instant.now());
         snapshot.setSpec(snapSpec);
@@ -618,7 +708,13 @@ public class SubmissionAcceptService {
                     latest.getMetadata().getAnnotations().remove(APPROVING_AT_ANNO);
                     latest.getMetadata().getAnnotations().remove(APPROVING_CLAIM_ANNO);
                 }
-                return client.update(latest).thenReturn(postName);
+                return client.update(latest)
+                    // 落 APPROVED 遇乐观锁冲突属「被其他操作抢先」，映射 ClaimConflict，
+                    // 回滚按 claim 校验不会误删成功草稿（HALO-177/163）
+                    .onErrorMap(HighlightsEndpoint::isOptimisticLockFailure,
+                        error -> new ClaimConflictException(
+                            "该投稿已被其他操作处理，请稍后刷新重试"))
+                    .thenReturn(postName);
             });
     }
 

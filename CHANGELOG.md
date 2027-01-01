@@ -4,6 +4,15 @@
 
 ---
 
+## 0.0.24 · 2027-01-01（第五轮复检 · 投稿侧残留收口）
+
+*影响面：审核令牌纪元与权限、验证码桶/冷却与 claim、采纳租约与孤儿草稿、划线限流与后台 UI；投稿与划线数据零迁移。*
+- 【高】审核令牌纪元与开关状态持久化到 ConfigMap，关→开原子递增、读失败 `-1` 作废，重启不再复活旧令牌；`super-role`/`admin` 显式纳入 view/status 与 MCP 鉴权；`resend-review` 授权补进 roleTemplate，manage 重发审核邮件不再 403。
+- 【中】验证码校验失败达上限只清 `codes` 保留桶与冷却戳，verify/restore/prune/淘汰统一邮箱分段锁；claim 改 8 分片 ConfigMap、release 重试 3 次、繁忙 429；订阅清理单飞且不删在途订阅；启动游标归一化历史大小写 contact、动作超时 15s < claim 租约 30s。
+- 【中】采纳心跳失败改 `log.warn`、fencing 校验、claim 双校验孤儿草稿与快照对账、确定性快照名、撞名后缀上限 20；划线旧数组与分页形状统一限流与真实 `X-Highlight-Total`/`X-Highlight-Truncated`，拒绝低熵 sign；`stopped` 闩锁停启复位，`build.gradle` 按请求任务名判定前端构建。
+- 【中】旧默认邮箱迁移解析失败不落标记、乐观锁重试、ConfigMap 缺失置内存标记；UI 产物目录 `resources/ui` 与 README 口径同步，任务依赖与权限缓存重试修正。
+- 【小】87 个单测与构建全通过。
+
 ## 0.0.23 · 2027-01-01（第四轮复检总表 · 投稿侧清零）
 
 *影响面：投稿视图与审核权限、采纳草稿与同名文章、验证码桶与 ConfigMap CAS、投稿后台 UI；投稿与划线数据零迁移。*

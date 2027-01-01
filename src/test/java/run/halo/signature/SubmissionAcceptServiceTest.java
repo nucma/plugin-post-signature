@@ -190,6 +190,7 @@ class SubmissionAcceptServiceTest {
         var orphan = new run.halo.app.core.extension.content.Post();
         var meta = new Metadata();
         meta.setName(baseName);
+        meta.setVersion(1L);
         meta.setAnnotations(java.util.Map.of(
             SubmissionAcceptService.FROM_SUBMISSION_ANNO, "sub-20270101-001",
             SubmissionAcceptService.SUBMISSION_FINGERPRINT_ANNO,

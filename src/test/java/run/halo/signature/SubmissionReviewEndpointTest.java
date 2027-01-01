@@ -62,6 +62,7 @@ class SubmissionReviewEndpointTest {
             .thenReturn(Mono.empty());
         // 与真实 mailNotifier 的初始 epoch 对齐，否则合法令牌被误判为过期（HALO-261）
         when(mailNotifier.quickReviewEpoch()).thenReturn(1);
+        when(mailNotifier.currentQuickReviewEpoch()).thenReturn(Mono.just(1));
 
         var endpoint = new SubmissionReviewEndpoint(client, acceptService, mailNotifier,
             linkProcessor);

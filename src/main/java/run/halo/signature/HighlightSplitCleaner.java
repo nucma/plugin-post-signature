@@ -9,6 +9,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Component;
@@ -64,10 +65,32 @@ public class HighlightSplitCleaner {
     private final AtomicBoolean stopped = new AtomicBoolean(false);
     /** 快速停启时上一轮尚未结束，本轮排队补跑，避免整轮清理缺失（HALO-270）。 */
     private final AtomicBoolean rerunRequested = new AtomicBoolean(false);
+    /** 代次号：stop/start 各自递增，旧代次已派发的异步任务不会在新周期写库（HALO-099/270/313）。 */
+    private final AtomicLong generation = new AtomicLong(0);
+    /** 补跑订阅句柄：纳入 stop dispose，避免停插件后补跑仍执行（HALO-270）。 */
+    private volatile reactor.core.Disposable rerunTask;
+
+    /** 插件 start 时复位 stopped 并换新代次，使同 bean 停启后清理能再跑一轮（HALO-099/270/313）。 */
+    public void start() {
+        stopped.set(false);
+        rerunRequested.set(false);
+        generation.incrementAndGet();
+    }
 
     /** 插件停用/卸载时调用，立即阻止后续批次的删改派发。 */
     public void stop() {
         stopped.set(true);
+        generation.incrementAndGet();
+        rerunRequested.set(false);
+        var pending = rerunTask;
+        rerunTask = null;
+        if (pending != null && !pending.isDisposed()) {
+            pending.dispose();
+        }
+    }
+
+    private boolean active(long gen) {
+        return !stopped.get() && generation.get() == gen;
     }
 
     /** 包级可见，供单测确认补跑轮次已结束。 */
@@ -80,7 +103,8 @@ public class HighlightSplitCleaner {
      * 按页取实体而非 listAllNames + 逐条 fetch，消除 N+1 与全量内存尖峰（HALO-099）。
      */
     public Mono<CleanupResult> runOnce() {
-        if (stopped.get()) {
+        var gen = generation.get();
+        if (!active(gen)) {
             log.info("划线去重任务已停止，跳过本次触发");
             return Mono.just(CleanupResult.zero());
         }
@@ -90,7 +114,7 @@ public class HighlightSplitCleaner {
             log.info("划线去重任务正在执行，已排队补跑");
             return Mono.just(CleanupResult.zero());
         }
-        return scanAfter(null, 0)
+        return scanAfter(null, 0, gen)
             .doOnSuccess(result -> {
                 if (!result.isNoop()) {
                     log.info("划线去重完成：{}", result);
@@ -99,18 +123,19 @@ public class HighlightSplitCleaner {
             .doOnError(error -> log.warn("划线去重任务失败（不影响插件运行）", error))
             .doFinally(signal -> {
                 running.set(false);
-                if (rerunRequested.compareAndSet(true, false) && !stopped.get()) {
-                    reactor.core.publisher.Mono.defer(this::runOnce)
+                if (rerunRequested.compareAndSet(true, false) && active(gen)) {
+                    var task = reactor.core.publisher.Mono.defer(() -> runOnce())
                         .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
                         .subscribe(result -> log.info("划线去重补跑完成：{}", result),
                             error -> log.warn("划线去重补跑失败", error));
+                    rerunTask = task;
                 }
             });
     }
 
     /** 以 metadata.name 为游标逐页分页扫描：删除不会让游标左移漏项，也不是全量 listAll（HALO-099）。 */
-    private Mono<CleanupResult> scanAfter(String cursor, int scannedBatches) {
-        if (stopped.get() || scannedBatches >= 10_000) {
+    private Mono<CleanupResult> scanAfter(String cursor, int scannedBatches, long gen) {
+        if (!active(gen) || scannedBatches >= 10_000) {
             return Mono.just(CleanupResult.zero());
         }
         var options = cursor == null
@@ -124,20 +149,20 @@ public class HighlightSplitCleaner {
                     Sort.by(Sort.Order.asc("metadata.name"))))
             .flatMap(result -> {
                 var items = result.getItems() == null ? List.<Highlight>of() : result.getItems();
-                if (items.isEmpty() || stopped.get()) {
+                if (items.isEmpty() || !active(gen)) {
                     return Mono.just(CleanupResult.zero());
                 }
                 var last = items.get(items.size() - 1).getMetadata().getName();
                 var mergeable = items.stream().filter(HighlightSplitCleaner::mergeable).toList();
-                return cleanBatch(mergeable)
+                return cleanBatch(mergeable, gen)
                     .flatMap(batchResult -> items.size() < CLEAN_BATCH_SIZE
                         ? Mono.just(batchResult)
-                        : scanAfter(last, scannedBatches + 1).map(batchResult::plus));
+                        : scanAfter(last, scannedBatches + 1, gen).map(batchResult::plus));
             })
             .defaultIfEmpty(CleanupResult.zero());
     }
 
-    private Mono<CleanupResult> cleanBatch(List<Highlight> batch) {
+    private Mono<CleanupResult> cleanBatch(List<Highlight> batch, long gen) {
         var grouped = new java.util.LinkedHashMap<String, List<Highlight>>();
         for (var highlight : batch) {
             grouped.computeIfAbsent(deterministicNameOf(highlight), k -> new ArrayList<>())
@@ -145,7 +170,7 @@ public class HighlightSplitCleaner {
         }
         return Flux.fromIterable(grouped.entrySet())
             .flatMap(entry -> {
-                if (stopped.get()) {
+                if (!active(gen)) {
                     return Mono.just(CleanupResult.zero());
                 }
                 var local = entry.getValue();
@@ -161,9 +186,9 @@ public class HighlightSplitCleaner {
                         Sort.unsorted())
                     .collectList()
                     .map(full -> full.isEmpty() ? local : full)
-                    .flatMap(full -> stopped.get()
+                    .flatMap(full -> !active(gen)
                         ? Mono.just(CleanupResult.zero())
-                        : cleanGroup(canonicalName, full))
+                        : cleanGroup(canonicalName, full, gen))
                     .onErrorResume(error -> {
                         log.warn("划线去重失败 key={}", canonicalName, error);
                         return Mono.just(CleanupResult.zero());
@@ -186,7 +211,8 @@ public class HighlightSplitCleaner {
             highlight.getSpec().getPostName(), highlight.getSpec().getText());
     }
 
-    private Mono<CleanupResult> cleanGroup(String canonicalName, Collection<Highlight> records) {
+    private Mono<CleanupResult> cleanGroup(String canonicalName, Collection<Highlight> records,
+        long gen) {
         var list = new ArrayList<>(records);
         var canonical = list.stream()
             .filter(highlight -> canonicalName.equals(nameOf(highlight)))
@@ -194,7 +220,7 @@ public class HighlightSplitCleaner {
             .orElse(null);
         if (canonical == null) {
             // 全组都是旧随机名：以最早记录为基底重建确定性 name 记录。
-            return rebuildGroup(canonicalName, list);
+            return rebuildGroup(canonicalName, list, gen);
         }
         var redundants = list.stream()
             .filter(highlight -> !canonicalName.equals(nameOf(highlight)))
@@ -203,93 +229,106 @@ public class HighlightSplitCleaner {
             // 只有一条确定性记录：已是终态，不产生任何写操作（幂等重跑走这里）。
             return Mono.just(CleanupResult.zero());
         }
-        return mergeSigners(canonicalName, unionSigners(redundants))
-            .flatMap(merged -> absorbAll(canonicalName, redundants))
+        return mergeSigners(canonicalName, unionSigners(redundants), gen)
+            .flatMap(merged -> absorbAll(canonicalName, redundants, gen))
             // canonical 在扫描后被并发删掉了：退回重建路径。
-            .switchIfEmpty(Mono.defer(() -> rebuildGroup(canonicalName, list)));
+            .switchIfEmpty(Mono.defer(() -> rebuildGroup(canonicalName, list, gen)));
     }
 
-    private Mono<CleanupResult> rebuildGroup(String canonicalName, List<Highlight> records) {
+    private Mono<CleanupResult> rebuildGroup(String canonicalName, List<Highlight> records,
+        long gen) {
         var base = records.stream().min(EARLIEST_FIRST).orElseThrow();
         var signers = unionSigners(records);
         var candidate = newCanonical(canonicalName, base, signers);
         return createCanonical(canonicalName, candidate, signers,
-                HighlightsEndpoint.CREATE_CONFLICT_RETRIES)
-            .flatMap(created -> absorbAll(canonicalName, records))
-            .map(result -> new CleanupResult(1, 1, result.deleted()));
+                HighlightsEndpoint.CREATE_CONFLICT_RETRIES, gen)
+            .flatMap(created -> absorbAll(canonicalName, records, gen)
+                .map(result -> new CleanupResult(1, created ? 1 : 0, result.deleted())))
+            .switchIfEmpty(Mono.defer(() -> absorbAll(canonicalName, records, gen)
+                .map(result -> new CleanupResult(1, 0, result.deleted()))));
     }
 
     /**
      * 新建确定性记录；撞唯一键（并发 submit 抢先创建）时退避后重查，
      * 命中则直接并入对方记录——与 {@code findOrCreate} 同一套恢复策略。
+     *
+     * @return true=本次真实新建了 canonical，false=复用了并发对手已建记录
      */
-    private Mono<Highlight> createCanonical(String canonicalName, Highlight candidate,
-        Set<String> signers, int remainingRetries) {
+    private Mono<Boolean> createCanonical(String canonicalName, Highlight candidate,
+        Set<String> signers, int remainingRetries, long gen) {
+        if (!active(gen)) {
+            return Mono.just(false);
+        }
         return client.create(candidate)
-            .flatMap(created -> mergeSigners(canonicalName, signers))
+            .flatMap(created -> mergeSigners(canonicalName, signers, gen).thenReturn(true))
             .onErrorResume(HighlightsEndpoint::isCreateConflict, error -> {
-                if (remainingRetries <= 0) {
+                if (remainingRetries <= 0 || !active(gen)) {
                     return Mono.error(error);
                 }
                 return Mono.delay(HighlightsEndpoint.CREATE_CONFLICT_BACKOFF)
                     .then(Mono.defer(() -> client.fetch(Highlight.class, canonicalName)))
-                    .flatMap(existing -> mergeSigners(canonicalName, signers))
+                    .flatMap(existing -> mergeSigners(canonicalName, signers, gen).thenReturn(false))
                     .switchIfEmpty(Mono.defer(() -> createCanonical(canonicalName, candidate,
-                        signers, remainingRetries - 1)));
+                        signers, remainingRetries - 1, gen)));
             });
     }
 
-    /** 把冗余记录的 signers 吸收进 canonical，然后由删除前的最新状态校验把关。 */
-    private Mono<CleanupResult> absorbAll(String canonicalName, List<Highlight> redundants) {
+    /** 把冗余记录的 signers 吸收进 canonical，按真实删除数统计（HALO-318）。 */
+    private Mono<CleanupResult> absorbAll(String canonicalName, List<Highlight> redundants,
+        long gen) {
         return Flux.fromIterable(redundants)
             .map(HighlightSplitCleaner::nameOf)
             .filter(name -> !canonicalName.equals(name))
-            .concatMap(name -> absorbAndDelete(canonicalName, name, ABSORB_MAX_ATTEMPTS))
-            .then(Mono.just(new CleanupResult(1, 0, redundants.size())));
+            .concatMap(name -> absorbAndDelete(canonicalName, name, ABSORB_MAX_ATTEMPTS, gen))
+            .reduce(0, Integer::sum)
+            .map(deleted -> new CleanupResult(1, 0, deleted));
     }
 
     /**
      * 吸收一条冗余记录并删除。删除前重取最新状态：若并发 submit 又写了新签名，
      * 重新吸收一轮；轮次耗尽则保留该记录（宁可留着稍后再清，也不丢签名）。
+     *
+     * @return 1=真实删除成功，0=未删除
      */
-    private Mono<Void> absorbAndDelete(String canonicalName, String redundantName, int remaining) {
-        if (stopped.get()) {
-            return Mono.empty();
+    private Mono<Integer> absorbAndDelete(String canonicalName, String redundantName,
+        int remaining, long gen) {
+        if (!active(gen)) {
+            return Mono.just(0);
         }
         return client.fetch(Highlight.class, redundantName)
             .switchIfEmpty(Mono.empty())
-            .flatMap(redundant -> mergeSigners(canonicalName, signersOf(redundant))
-                .flatMap(canonical -> stopped.get()
-                    ? Mono.<Void>empty()
+            .flatMap(redundant -> mergeSigners(canonicalName, signersOf(redundant), gen)
+                .flatMap(canonical -> !active(gen)
+                    ? Mono.<Integer>just(0)
                     : client.fetch(Highlight.class, redundantName)
                     .flatMap(latest -> {
-                        if (stopped.get()) {
-                            return Mono.<Void>empty();
+                        if (!active(gen)) {
+                            return Mono.just(0);
                         }
                         if (!signersOf(canonical).containsAll(signersOf(latest))) {
                             return remaining <= 0
-                                ? Mono.<Void>empty()
-                                : absorbAndDelete(canonicalName, redundantName, remaining - 1);
+                                ? Mono.<Integer>just(0)
+                                : absorbAndDelete(canonicalName, redundantName, remaining - 1, gen);
                         }
-                        return client.delete(latest).then();
+                        return client.delete(latest).thenReturn(1);
                     })
-                    .switchIfEmpty(Mono.empty())))
-            .then();
+                    .switchIfEmpty(Mono.just(0))))
+            .defaultIfEmpty(0);
     }
 
     /**
      * 把 {@code incoming} 并进 canonical 的 signers。无新增时不写库，
      * 这是「第二次运行零改动」的关键；乐观锁冲突沿用既有重试口径。
      */
-    private Mono<Highlight> mergeSigners(String canonicalName, Set<String> incoming) {
+    private Mono<Highlight> mergeSigners(String canonicalName, Set<String> incoming, long gen) {
         var additions = incoming == null ? Set.<String>of() : new LinkedHashSet<>(incoming);
         return Mono.defer(() -> {
-            if (stopped.get()) {
+            if (!active(gen)) {
                 return Mono.empty();
             }
             return client.fetch(Highlight.class, canonicalName)
                 .flatMap(latest -> {
-                    if (stopped.get()) {
+                    if (!active(gen)) {
                         return Mono.just(latest);
                     }
                     var spec = latest.getSpec();

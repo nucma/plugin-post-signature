@@ -87,6 +87,23 @@ public class HighlightsEndpoint implements CustomEndpoint {
     /** 单篇划线列表每页条数默认值与上限，防止单篇划线过多时一次全量返回。 */
     private static final int DEFAULT_PAGE_SIZE = 200;
     private static final int MAX_PAGE_SIZE = 500;
+    /** 旧数组形状 GET 的硬上限：最多 2 页 × 500 = 1000 条，杜绝匿名一次拉 25000 条（HALO-098/315）。 */
+    private static final int LEGACY_MAX_PAGES = 2;
+    private static final int LEGACY_PAGE_SIZE = 500;
+    /** 公开 GET 读限流：IP 60/分钟、全局 300/分钟，旧形状查询也受限（HALO-098/315）。 */
+    static final int READ_LIMIT_PER_MINUTE = 60;
+    static final int READ_GLOBAL_LIMIT_PER_MINUTE = 300;
+    private static final String GLOBAL_READ_LIMITER_NAME = "highlight-read-global";
+    private static final RateLimiterConfig READ_IP_LIMITER_CONFIG = RateLimiterConfig.custom()
+        .limitForPeriod(READ_LIMIT_PER_MINUTE)
+        .limitRefreshPeriod(Duration.ofMinutes(1))
+        .timeoutDuration(Duration.ZERO)
+        .build();
+    private static final RateLimiterConfig READ_GLOBAL_LIMITER_CONFIG = RateLimiterConfig.custom()
+        .limitForPeriod(READ_GLOBAL_LIMIT_PER_MINUTE)
+        .limitRefreshPeriod(Duration.ofMinutes(1))
+        .timeoutDuration(Duration.ZERO)
+        .build();
 
     /** 单个 IP 每分钟可执行的写操作次数。 */
     static final int WRITE_LIMIT_PER_MINUTE = 10;
@@ -180,7 +197,24 @@ public class HighlightsEndpoint implements CustomEndpoint {
                 return ServerResponse.status(HttpStatus.SERVICE_UNAVAILABLE)
                     .contentType(MediaType.APPLICATION_JSON)
                     .bodyValue(Map.of("title", "服务暂不可用", "detail", "查询划线失败，请稍后再试"));
-            });
+            })
+            .transformDeferred(RateLimiterOperator.of(globalReadLimiter()))
+            .transformDeferred(RateLimiterOperator.of(readLimiterFor(request)))
+            .onErrorResume(RequestNotPermitted.class, e -> tooManyRequests(
+                "查询划线过于频繁，请稍后再试"));
+    }
+
+    private RateLimiter globalReadLimiter() {
+        limiterNames.add(GLOBAL_READ_LIMITER_NAME);
+        return rateLimiterRegistry.rateLimiter(GLOBAL_READ_LIMITER_NAME, READ_GLOBAL_LIMITER_CONFIG);
+    }
+
+    private RateLimiter readLimiterFor(ServerRequest request) {
+        var name = "highlight-read-ip-" + clientIp(request);
+        limiterNames.add(name);
+        limiterLastUsed.put(name, System.currentTimeMillis());
+        pruneLimitersIfNeeded();
+        return rateLimiterRegistry.rateLimiter(name, READ_IP_LIMITER_CONFIG);
     }
 
     /**
@@ -219,38 +253,43 @@ public class HighlightsEndpoint implements CustomEndpoint {
     }
 
     /**
-     * 旧主题（site-search.js 按数组解析）兼容路径：不再只取第一页 200 条静默截断，
-     * 而是按页拉齐并附 X-Highlight-Total / X-Highlight-HasMore 响应头（HALO-170）。
+     * 旧主题（site-search.js 按数组解析）兼容路径：硬上限 {@value #LEGACY_MAX_PAGES} 页
+     * （每页 {@value #LEGACY_PAGE_SIZE} 条），附真实总数 X-Highlight-Total 与
+     * X-Highlight-Truncated 截断信号，不再无上限拉齐 25000 条（HALO-098/170/315）。
      */
     private Mono<ServerResponse> listAllPages(String postName) {
         var sort = Sort.by(Sort.Order.asc("spec.start"), Sort.Order.asc("metadata.name"));
-        return fetchAllPages(postName, 1, sort, new java.util.ArrayList<>(), 0)
+        return fetchLegacyPages(postName, sort)
             .flatMap(result -> {
                 var items = result.items().stream().map(this::toView).toList();
                 return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                     .header("X-Highlight-Total", String.valueOf(result.total()))
                     .header("X-Highlight-HasMore", String.valueOf(result.hasMore()))
+                    .header("X-Highlight-Truncated", String.valueOf(result.hasMore()))
                     .bodyValue(items);
             });
     }
 
     private record AllPages(java.util.List<Highlight> items, long total, boolean hasMore) {}
 
-    private Mono<AllPages> fetchAllPages(String postName, int page, Sort sort,
-        java.util.List<Highlight> collected, int rounds) {
-        if (rounds >= 50) {
-            return Mono.just(new AllPages(collected, collected.size(), true));
-        }
+    private Mono<AllPages> fetchLegacyPages(String postName, Sort sort) {
         return client.listBy(Highlight.class, byPostAndTextQuery(postName, null),
-                run.halo.app.extension.PageRequestImpl.of(page, MAX_PAGE_SIZE, sort))
-            .flatMap(result -> {
-                var items = result.getItems() == null ? List.<Highlight>of() : result.getItems();
-                collected.addAll(items);
-                var total = result.getTotal();
-                boolean hasMore = (long) collected.size() < total && !items.isEmpty();
-                return hasMore
-                    ? fetchAllPages(postName, page + 1, sort, collected, rounds + 1)
-                    : Mono.just(new AllPages(collected, total, false));
+                run.halo.app.extension.PageRequestImpl.of(1, LEGACY_PAGE_SIZE, sort))
+            .flatMap(first -> {
+                var collected = new java.util.ArrayList<>(first.getItems() == null
+                    ? List.<Highlight>of() : first.getItems());
+                var total = first.getTotal();
+                if (total <= collected.size() || LEGACY_MAX_PAGES <= 1) {
+                    return Mono.just(new AllPages(collected, total, false));
+                }
+                return client.listBy(Highlight.class, byPostAndTextQuery(postName, null),
+                        run.halo.app.extension.PageRequestImpl.of(2, LEGACY_PAGE_SIZE, sort))
+                    .map(second -> {
+                        if (second.getItems() != null) {
+                            collected.addAll(second.getItems());
+                        }
+                        return new AllPages(collected, total, total > collected.size());
+                    });
             });
     }
 
@@ -264,6 +303,10 @@ public class HighlightsEndpoint implements CustomEndpoint {
                 .contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(body))
             .onErrorResume(IllegalArgumentException.class, e -> badRequest(e.getMessage()))
+            .onErrorResume(SnapshotUnavailableException.class,
+                e -> ServerResponse.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(Map.of("title", "服务暂不可用", "detail", "读取文章正文快照失败，请稍后再试")))
             .transformDeferred(RateLimiterOperator.of(globalWriteLimiter()))
             /* 顺序不能反（HALO-203）：后应用的限流器在更外层先执行——IP 限流必须先于全站限流
                扣配额，否则单 IP 每次被 IP 限流拒绝前都已消耗一个全站配额，60 次就能把全站打满。 */
@@ -338,11 +381,15 @@ public class HighlightsEndpoint implements CustomEndpoint {
     }
 
     private static Mono<ServerResponse> tooManyRequests() {
+        return tooManyRequests("划线操作过于频繁，请稍后再试");
+    }
+
+    private static Mono<ServerResponse> tooManyRequests(String detail) {
         return ServerResponse.status(HttpStatus.TOO_MANY_REQUESTS)
             .contentType(MediaType.APPLICATION_JSON)
             .bodyValue(Map.of(
                 "title", "请求过于频繁",
-                "detail", "划线操作过于频繁，请稍后再试",
+                "detail", detail,
                 "status", HttpStatus.TOO_MANY_REQUESTS.value()));
     }
 
@@ -357,8 +404,10 @@ public class HighlightsEndpoint implements CustomEndpoint {
         }
         if (isBlank(req.sign) || req.sign.length() < MIN_SIGN_LENGTH
             || req.sign.length() > MAX_SIGN_LENGTH
-            || !req.sign.matches("[A-Za-z0-9_-]+")) {
-            // 客户端自选 sign 必须有 ≥128-bit 熵，避免猜到他人 sign 取消其划线（HALO-111）
+            || !req.sign.matches("[A-Za-z0-9_-]+")
+            || !hasSufficientSignEntropy(req.sign)) {
+            // 客户端自选 sign 必须有 ≥128-bit 熵：长度之外还拒重复/低多样性模式，
+            // 避免 22 个相同字符之类轻易猜到他人 sign 取消其划线（HALO-111）
             return Mono.error(new IllegalArgumentException("sign 缺失或熵不足"));
         }
         if (req.start == null || req.end == null || req.start < 0 || req.end <= req.start
@@ -382,6 +431,27 @@ public class HighlightsEndpoint implements CustomEndpoint {
                     return req;
                 }))
             .thenReturn(req);
+    }
+
+    /** 拒绝低熵模式：至少 12 种字符、任一字符占比 ≤ 25%、无 4 连重复（HALO-111）。 */
+    static boolean hasSufficientSignEntropy(String sign) {
+        var counts = new java.util.HashMap<Character, Integer>();
+        int maxRun = 1;
+        int run = 1;
+        for (int i = 0; i < sign.length(); i++) {
+            char ch = sign.charAt(i);
+            counts.merge(ch, 1, Integer::sum);
+            if (i > 0 && sign.charAt(i - 1) == ch) {
+                run++;
+                maxRun = Math.max(maxRun, run);
+            } else {
+                run = 1;
+            }
+        }
+        if (counts.size() < 12 || maxRun >= 4) {
+            return false;
+        }
+        return counts.values().stream().noneMatch(count -> count * 4 > sign.length());
     }
 
     private static boolean isPublicPublishedPost(run.halo.app.core.extension.content.Post post) {
@@ -414,12 +484,20 @@ public class HighlightsEndpoint implements CustomEndpoint {
                 if (patch == null) {
                     return Mono.error(new IllegalArgumentException("文章不存在"));
                 }
-                return Mono.just(Math.min(MAX_OFFSET, patch.length()));
+                return Mono.just(Math.min(MAX_OFFSET, renderedTextLength(patch)));
             })
             .switchIfEmpty(Mono.error(new IllegalArgumentException("文章不存在")))
-            .onErrorResume(error -> error instanceof IllegalArgumentException
-                ? Mono.error(error)
-                : Mono.error(new IllegalArgumentException("文章不存在")));
+            .onErrorMap(error -> error instanceof IllegalArgumentException ? error
+                : new SnapshotUnavailableException(error));
+    }
+
+    /** rawPatch 是 HTML，偏移上界必须按渲染后可见文本长度算，不能按含标签源码长度（HALO-269/098）。 */
+    static int renderedTextLength(String htmlPatch) {
+        var withoutTags = htmlPatch.replaceAll("<[^>]*>", "");
+        var decoded = withoutTags
+            .replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">")
+            .replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&");
+        return decoded.length();
     }
 
     private static int parsePositiveInt(String raw, int fallback) {
@@ -688,6 +766,13 @@ public class HighlightsEndpoint implements CustomEndpoint {
     }
 
     /* ---------- DTO ---------- */
+
+    /** 正文快照读取故障：与「文章不存在」明确区分，映射 503（HALO-269）。 */
+    static class SnapshotUnavailableException extends RuntimeException {
+        SnapshotUnavailableException(Throwable cause) {
+            super("failed to read release snapshot", cause);
+        }
+    }
 
     public static class SubmitRequest {
         public String postName;
