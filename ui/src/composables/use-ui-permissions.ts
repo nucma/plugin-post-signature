@@ -18,6 +18,8 @@ function loadPermissions(): Promise<Set<string> | null> {
       .then(({ data }) => {
         const roles = data?.roles;
         if (!roles) {
+          // roles 缺失不缓存空结果，保证重试能重新拉取（HALO-231）
+          cached = null;
           return null;
         }
         const granted = new Set<string>();

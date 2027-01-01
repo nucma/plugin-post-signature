@@ -24,13 +24,20 @@ import run.halo.app.extension.ReactiveExtensionClient;
 class SubmissionAcceptServiceTest {
 
     private final ReactiveExtensionClient client = mock(ReactiveExtensionClient.class);
-    private final SubmissionAcceptService service = new SubmissionAcceptService(client);
+    private final run.halo.app.core.user.service.RoleService roleService =
+        mock(run.halo.app.core.user.service.RoleService.class);
+    private final SubmissionAcceptService service = new SubmissionAcceptService(client, roleService);
 
     @org.junit.jupiter.api.BeforeEach
     void stubFetchDefaults() {
+        when(roleService.getRolesByUsername(anyString()))
+            .thenReturn(reactor.core.publisher.Flux.just("role-template-super-admin"));
+        when(roleService.contains(any(), any())).thenReturn(Mono.just(true));
         when(client.fetch(eq(Submission.class), anyString())).thenReturn(Mono.empty());
         when(client.fetch(eq(run.halo.app.core.extension.User.class), anyString()))
             .thenReturn(Mono.empty());
+        when(client.listAll(eq(run.halo.app.core.extension.User.class), any(), any()))
+            .thenReturn(reactor.core.publisher.Flux.empty());
         when(client.fetch(eq(run.halo.app.core.extension.content.Post.class), anyString()))
             .thenReturn(Mono.empty());
         when(client.fetch(eq(run.halo.app.core.extension.content.Snapshot.class), anyString()))
@@ -102,31 +109,32 @@ class SubmissionAcceptServiceTest {
     void newlyCreatedPostIsRolledBack() {
         stubAdminUser();
         var submission = pendingSubmission();
-        var createdPost = new run.halo.app.core.extension.content.Post();
-        var postMeta = new Metadata();
-        postMeta.setName(SubmissionAcceptService.deterministicPostName("sub-20270101-001"));
-        createdPost.setMetadata(postMeta);
-        createdPost.setSpec(new run.halo.app.core.extension.content.Post.PostSpec());
+        var createdPost = new java.util.concurrent.atomic.AtomicReference<
+            run.halo.app.core.extension.content.Post>();
 
         when(client.fetch(Submission.class, "sub-20270101-001"))
             .thenReturn(Mono.just(submission));
         when(client.update(any(Submission.class))).thenAnswer(inv -> Mono.just(inv.getArgument(0)));
         when(client.fetch(eq(run.halo.app.core.extension.content.Post.class), anyString()))
-            .thenReturn(Mono.empty(), Mono.just(createdPost));
+            .thenAnswer(inv -> createdPost.get() == null
+                ? Mono.empty() : Mono.just(createdPost.get()));
         when(client.create(any())).thenAnswer(inv -> {
             Object arg = inv.getArgument(0);
             if (arg instanceof run.halo.app.core.extension.content.Snapshot) {
                 return Mono.error(new IllegalStateException("snapshot create failed"));
             }
+            if (arg instanceof run.halo.app.core.extension.content.Post post) {
+                createdPost.set(post);
+            }
             return Mono.just(arg);
         });
-        when(client.delete(any())).thenReturn(Mono.just(createdPost));
+        when(client.delete(any())).thenAnswer(inv -> Mono.just(inv.getArgument(0)));
 
         var error = assertThrows(IllegalArgumentException.class,
             () -> service.accept("sub-20270101-001", "admin").block());
         assertEquals(true, error.getMessage().contains("创建草稿失败"));
 
-        verify(client).delete(createdPost);
+        verify(client).delete(createdPost.get());
         assertEquals("PENDING", submission.getSpec().getStatus());
     }
 
@@ -183,9 +191,14 @@ class SubmissionAcceptServiceTest {
         var meta = new Metadata();
         meta.setName(baseName);
         meta.setAnnotations(java.util.Map.of(
-            SubmissionAcceptService.FROM_SUBMISSION_ANNO, "sub-20270101-001"));
+            SubmissionAcceptService.FROM_SUBMISSION_ANNO, "sub-20270101-001",
+            SubmissionAcceptService.SUBMISSION_FINGERPRINT_ANNO,
+            SubmissionAcceptService.fingerprintOf("投稿标题", "正文")));
         orphan.setMetadata(meta);
-        orphan.setSpec(new run.halo.app.core.extension.content.Post.PostSpec());
+        var orphanSpec = new run.halo.app.core.extension.content.Post.PostSpec();
+        orphanSpec.setPublish(false);
+        orphanSpec.setDeleted(false);
+        orphan.setSpec(orphanSpec);
 
         when(client.fetch(Submission.class, "sub-20270101-001"))
             .thenReturn(Mono.just(submission));
@@ -242,5 +255,63 @@ class SubmissionAcceptServiceTest {
 
         service.accept("sub-20270101-001", ReviewTokens.OPERATOR).block();
         assertEquals("zzz-editor", created.get().getSpec().getOwner());
+    }
+
+    @Test
+    @DisplayName("HALO-257：已发布或人工编辑过的孤儿草稿绝不清理")
+    void publishedOrEditedOrphanIsNeverDeleted() throws Exception {
+        stubAdminUser();
+        var submission = pendingSubmission();
+        submission.getSpec().setStatus("APPROVING");
+        submission.getMetadata().setAnnotations(new java.util.HashMap<>(java.util.Map.of(
+            SubmissionAcceptService.APPROVING_AT_ANNO,
+            String.valueOf(java.time.Instant.now().minus(java.time.Duration.ofHours(1)).toEpochMilli()))));
+        var baseName = SubmissionAcceptService.deterministicPostName("sub-20270101-001");
+        var published = new run.halo.app.core.extension.content.Post();
+        var meta = new Metadata();
+        meta.setName(baseName);
+        meta.setAnnotations(java.util.Map.of(
+            SubmissionAcceptService.FROM_SUBMISSION_ANNO, "sub-20270101-001",
+            SubmissionAcceptService.SUBMISSION_FINGERPRINT_ANNO,
+            SubmissionAcceptService.fingerprintOf("投稿标题", "正文")));
+        published.setMetadata(meta);
+        var spec = new run.halo.app.core.extension.content.Post.PostSpec();
+        spec.setPublish(true);
+        spec.setHeadSnapshot("snap-1");
+        spec.setBaseSnapshot("snap-1");
+        published.setSpec(spec);
+
+        when(client.fetch(Submission.class, "sub-20270101-001"))
+            .thenReturn(Mono.just(submission));
+        when(client.update(any(Submission.class))).thenAnswer(inv -> Mono.just(inv.getArgument(0)));
+        when(client.fetch(eq(run.halo.app.core.extension.content.Post.class), eq(baseName)))
+            .thenReturn(Mono.just(published));
+        when(client.fetch(eq(run.halo.app.core.extension.content.Post.class),
+            eq(baseName + "-2"))).thenReturn(Mono.empty());
+        when(client.create(any())).thenAnswer(inv -> Mono.just(inv.getArgument(0)));
+
+        service.accept("sub-20270101-001", "admin").block();
+        verify(client, never()).delete(published);
+        assertEquals(baseName + "-2", submission.getSpec().getPostName());
+    }
+
+    @Test
+    @DisplayName("HALO-258：旧 claim 回滚不得删除新 claim 同名草稿")
+    void staleClaimRollbackCannotDeleteNewClaimPost() throws Exception {
+        var post = new run.halo.app.core.extension.content.Post();
+        var meta = new Metadata();
+        meta.setName("sub-x");
+        meta.setAnnotations(java.util.Map.of(
+            SubmissionAcceptService.CREATED_BY_CLAIM_ANNO, "new-claim"));
+        post.setMetadata(meta);
+        when(client.fetch(eq(run.halo.app.core.extension.content.Post.class), eq("sub-x")))
+            .thenReturn(Mono.just(post));
+
+        var method = SubmissionAcceptService.class.getDeclaredMethod(
+            "deleteQuietlyIfClaim", Class.class, String.class, String.class);
+        method.setAccessible(true);
+        ((Mono<?>) method.invoke(service,
+            run.halo.app.core.extension.content.Post.class, "sub-x", "old-claim")).block();
+        verify(client, never()).delete(any());
     }
 }

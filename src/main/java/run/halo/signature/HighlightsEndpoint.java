@@ -77,6 +77,8 @@ import run.halo.app.plugin.ApiVersion;
 public class HighlightsEndpoint implements CustomEndpoint {
 
     private static final int MAX_TEXT_LENGTH = 4000;
+    /** sign 至少 128-bit 随机（base64url 22 字符 / 十六进制 32 字符），与主题侧一致（HALO-111）。 */
+    private static final int MIN_SIGN_LENGTH = 22;
     private static final int MAX_SIGN_LENGTH = 64;
     private static final int MAX_POST_NAME_LENGTH = 200;
     private static final int MAX_SIGNERS = 50000;
@@ -168,39 +170,88 @@ public class HighlightsEndpoint implements CustomEndpoint {
         int size = Math.min(MAX_PAGE_SIZE,
             parsePositiveInt(request.queryParam("size").orElse(String.valueOf(DEFAULT_PAGE_SIZE)),
                 DEFAULT_PAGE_SIZE));
-        // 文章必须已发布且公开未删除，草稿/私密/已删文章一律 404，避免存在性探测（HALO-098/173）
+        // 文章必须已发布且公开未删除，草稿/私密/已删文章一律 400「文章不存在」，避免存在性探测（HALO-098/173/256）
         return requirePublicPublishedPost(postName)
-            .then(Mono.defer(() -> {
-                // 服务端分页 + 元信息（HALO-170）：按 spec.start + metadata.name 索引排序
-                var sort = Sort.by(Sort.Order.asc("spec.start"), Sort.Order.asc("metadata.name"));
-                var pageRequest = run.halo.app.extension.PageRequestImpl.of(page, size, sort);
-                return client.listBy(Highlight.class, byPostAndTextQuery(postName, null), pageRequest)
-                    .flatMap(result -> {
-                        var items = result.getItems() == null
-                            ? List.<HighlightView>of()
-                            : result.getItems().stream().map(this::toView).toList();
-                        var total = result.getTotal();
-                        boolean hasMore = (long) page * size < total;
-                        // 兼容旧主题（site-search.js 按数组解析）：不带 page/size 时仍返回数组，
-                        // 并通过响应头提供分页元信息；带 page/size 时返回分页对象（HALO-226）。
-                        var response = ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
-                            .header("X-Highlight-Total", String.valueOf(total))
-                            .header("X-Highlight-HasMore", String.valueOf(hasMore));
-                        return paged
-                            ? response.bodyValue(new HighlightPage(items, total, page, size, hasMore))
-                            : response.bodyValue(items);
-                    });
-            }))
-            .doOnError(error -> log.error("查询划线失败 postName={}", postName, error));
+            .switchIfEmpty(Mono.defer(() -> paged
+                ? listPage(postName, page, size)
+                : listAllPages(postName)))
+            .onErrorResume(error -> {
+                log.error("查询划线失败 postName={}", postName, error);
+                return ServerResponse.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(Map.of("title", "服务暂不可用", "detail", "查询划线失败，请稍后再试"));
+            });
     }
 
-    private Mono<Void> requirePublicPublishedPost(String postName) {
+    /**
+     * 校验文章状态：返回空流表示通过，返回 400 响应表示拒绝。
+     * 不把错误吞成空完成，避免草稿/私密/不存在文章仍可匿名读划线（HALO-256）。
+     */
+    private Mono<ServerResponse> requirePublicPublishedPost(String postName) {
         return client.fetch(run.halo.app.core.extension.content.Post.class, postName)
             .filter(HighlightsEndpoint::isPublicPublishedPost)
-            .switchIfEmpty(Mono.error(new IllegalArgumentException("文章不存在")))
-            .then()
-            .onErrorResume(IllegalArgumentException.class,
-                error -> badRequest("文章不存在").then());
+            .hasElement()
+            .flatMap(present -> present
+                ? Mono.<ServerResponse>empty()
+                : badRequest("文章不存在"))
+            .onErrorResume(error -> {
+                log.warn("查询文章发布状态失败，按不存在处理 postName={}", postName, error);
+                return badRequest("文章不存在");
+            });
+    }
+
+    /** 服务端分页 + 元信息（HALO-170）：按 spec.start + metadata.name 索引排序。 */
+    private Mono<ServerResponse> listPage(String postName, int page, int size) {
+        var sort = Sort.by(Sort.Order.asc("spec.start"), Sort.Order.asc("metadata.name"));
+        var pageRequest = run.halo.app.extension.PageRequestImpl.of(page, size, sort);
+        return client.listBy(Highlight.class, byPostAndTextQuery(postName, null), pageRequest)
+            .flatMap(result -> {
+                var items = result.getItems() == null
+                    ? List.<HighlightView>of()
+                    : result.getItems().stream().map(this::toView).toList();
+                var total = result.getTotal();
+                boolean hasMore = (long) page * size < total;
+                return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                    .header("X-Highlight-Total", String.valueOf(total))
+                    .header("X-Highlight-HasMore", String.valueOf(hasMore))
+                    .bodyValue(new HighlightPage(items, total, page, size, hasMore));
+            });
+    }
+
+    /**
+     * 旧主题（site-search.js 按数组解析）兼容路径：不再只取第一页 200 条静默截断，
+     * 而是按页拉齐并附 X-Highlight-Total / X-Highlight-HasMore 响应头（HALO-170）。
+     */
+    private Mono<ServerResponse> listAllPages(String postName) {
+        var sort = Sort.by(Sort.Order.asc("spec.start"), Sort.Order.asc("metadata.name"));
+        return fetchAllPages(postName, 1, sort, new java.util.ArrayList<>(), 0)
+            .flatMap(result -> {
+                var items = result.items().stream().map(this::toView).toList();
+                return ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                    .header("X-Highlight-Total", String.valueOf(result.total()))
+                    .header("X-Highlight-HasMore", String.valueOf(result.hasMore()))
+                    .bodyValue(items);
+            });
+    }
+
+    private record AllPages(java.util.List<Highlight> items, long total, boolean hasMore) {}
+
+    private Mono<AllPages> fetchAllPages(String postName, int page, Sort sort,
+        java.util.List<Highlight> collected, int rounds) {
+        if (rounds >= 50) {
+            return Mono.just(new AllPages(collected, collected.size(), true));
+        }
+        return client.listBy(Highlight.class, byPostAndTextQuery(postName, null),
+                run.halo.app.extension.PageRequestImpl.of(page, MAX_PAGE_SIZE, sort))
+            .flatMap(result -> {
+                var items = result.getItems() == null ? List.<Highlight>of() : result.getItems();
+                collected.addAll(items);
+                var total = result.getTotal();
+                boolean hasMore = (long) collected.size() < total && !items.isEmpty();
+                return hasMore
+                    ? fetchAllPages(postName, page + 1, sort, collected, rounds + 1)
+                    : Mono.just(new AllPages(collected, total, false));
+            });
     }
 
     // 包级可见（原 private）：仅供同包单测调用，公开路由与契约不变
@@ -304,8 +355,11 @@ public class HighlightsEndpoint implements CustomEndpoint {
         if (isBlank(req.text) || req.text.length() > MAX_TEXT_LENGTH) {
             return Mono.error(new IllegalArgumentException("text 缺失或超长"));
         }
-        if (isBlank(req.sign) || req.sign.length() > MAX_SIGN_LENGTH) {
-            return Mono.error(new IllegalArgumentException("sign 缺失或非法"));
+        if (isBlank(req.sign) || req.sign.length() < MIN_SIGN_LENGTH
+            || req.sign.length() > MAX_SIGN_LENGTH
+            || !req.sign.matches("[A-Za-z0-9_-]+")) {
+            // 客户端自选 sign 必须有 ≥128-bit 熵，避免猜到他人 sign 取消其划线（HALO-111）
+            return Mono.error(new IllegalArgumentException("sign 缺失或熵不足"));
         }
         if (req.start == null || req.end == null || req.start < 0 || req.end <= req.start
             || req.end > MAX_OFFSET) {
@@ -343,23 +397,29 @@ public class HighlightsEndpoint implements CustomEndpoint {
     }
 
     /**
-     * 正文长度上界：优先取 head/release 快照的 rawPatch 长度（Halo 文章正文存于快照），
-     * 拿不到快照时退回 {@value #MAX_OFFSET} 硬上限，杜绝 end=Integer.MAX_VALUE 灌水。
+     * 正文长度上界（HALO-269）：只取已发布正文对应的 release 快照 rawPatch 长度，
+     * 绝不用 headSnapshot（未发布编辑可放大/缩小上界）；快照缺失或读取失败一律 fail-closed，
+     * 不再退回 {@value #MAX_OFFSET} 过宽上界。
      */
     private Mono<Integer> contentLengthBound(run.halo.app.core.extension.content.Post post) {
         var spec = post.getSpec();
-        var snapshotName = StringUtils.isNotBlank(spec.getHeadSnapshot())
-            ? spec.getHeadSnapshot() : spec.getReleaseSnapshot();
+        var snapshotName = spec == null ? null : spec.getReleaseSnapshot();
         if (StringUtils.isBlank(snapshotName)) {
-            return Mono.just(MAX_OFFSET);
+            return Mono.error(new IllegalArgumentException("文章不存在"));
         }
         return client.fetch(run.halo.app.core.extension.content.Snapshot.class, snapshotName)
-            .map(snapshot -> {
+            .flatMap(snapshot -> {
                 var snapSpec = snapshot.getSpec();
                 var patch = snapSpec == null ? null : snapSpec.getRawPatch();
-                return Math.min(MAX_OFFSET, patch == null ? MAX_OFFSET : patch.length());
+                if (patch == null) {
+                    return Mono.error(new IllegalArgumentException("文章不存在"));
+                }
+                return Mono.just(Math.min(MAX_OFFSET, patch.length()));
             })
-            .defaultIfEmpty(MAX_OFFSET);
+            .switchIfEmpty(Mono.error(new IllegalArgumentException("文章不存在")))
+            .onErrorResume(error -> error instanceof IllegalArgumentException
+                ? Mono.error(error)
+                : Mono.error(new IllegalArgumentException("文章不存在")));
     }
 
     private static int parsePositiveInt(String raw, int fallback) {

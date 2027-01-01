@@ -260,9 +260,10 @@ public class SubmissionMcpToolProvider implements McpToolProvider {
         if (status != null) {
             builder.andQuery(Queries.equal("spec.status", status));
         }
-        return client.listBy(Submission.class, builder.build(),
+        return canManage().flatMap(manage -> client.listBy(Submission.class, builder.build(),
             run.halo.app.extension.PageRequestImpl.of(page, size))
-            .map(result -> McpToolResult.success(pageContent(result), summaryOf(result)));
+            .map(result -> McpToolResult.success(pageContent(result, Boolean.TRUE.equals(manage)),
+                summaryOf(result))));
     }
 
     private static String summaryOf(run.halo.app.extension.ListResult<Submission> result) {
@@ -271,9 +272,9 @@ public class SubmissionMcpToolProvider implements McpToolProvider {
     }
 
     private static Map<String, Object> pageContent(
-        run.halo.app.extension.ListResult<Submission> result) {
+        run.halo.app.extension.ListResult<Submission> result, boolean fullContact) {
         var items = result.getItems().stream()
-            .map(SubmissionMcpToolProvider::summary)
+            .map(submission -> summary(submission, fullContact))
             .toList();
         Map<String, Object> content = new LinkedHashMap<>();
         content.put("page", result.getPage());
@@ -284,12 +285,18 @@ public class SubmissionMcpToolProvider implements McpToolProvider {
     }
 
     static Map<String, Object> summary(Submission submission) {
+        return summary(submission, false);
+    }
+
+    /** HALO-259：与 UI 脱敏口径一致，只有 manage 角色才能拿到完整联系方式。 */
+    static Map<String, Object> summary(Submission submission, boolean fullContact) {
         var spec = submission.getSpec();
+        var contact = spec == null ? null : spec.getContact();
         Map<String, Object> content = new LinkedHashMap<>();
         content.put("name", submission.getMetadata().getName());
         content.put("title", spec == null ? null : spec.getTitle());
         content.put("author", spec == null ? null : spec.getAuthor());
-        content.put("contact", spec == null ? null : spec.getContact());
+        content.put("contact", fullContact ? contact : SubmissionViewEndpoint.maskContact(contact));
         content.put("type", spec == null || spec.getType() == null
             ? "article" : spec.getType());
         content.put("url", spec == null ? null : spec.getUrl());
@@ -301,14 +308,19 @@ public class SubmissionMcpToolProvider implements McpToolProvider {
 
     private Mono<McpToolResult> doGet(Map<String, Object> args) {
         var name = requireString(args, "name");
-        return client.fetch(Submission.class, name)
-            .map(submission -> McpToolResult.success(detail(submission), "Submission detail"))
+        return canManage().flatMap(manage -> client.fetch(Submission.class, name)
+            .map(submission -> McpToolResult.success(detail(submission, Boolean.TRUE.equals(manage)),
+                "Submission detail"))
             .switchIfEmpty(Mono.just(McpToolResult.error("NOT_FOUND",
-                "Submission not found: " + name)));
+                "Submission not found: " + name))));
     }
 
     static Map<String, Object> detail(Submission submission) {
-        var content = new LinkedHashMap<>(summary(submission));
+        return detail(submission, false);
+    }
+
+    static Map<String, Object> detail(Submission submission, boolean fullContact) {
+        var content = new LinkedHashMap<>(summary(submission, fullContact));
         var spec = submission.getSpec();
         content.put("content", spec == null ? null : spec.getContent());
         content.put("source", spec == null ? null : spec.getSource());
@@ -360,7 +372,14 @@ public class SubmissionMcpToolProvider implements McpToolProvider {
                     "status", "APPROVED"),
                 "Submission accepted, draft post created: " + result.postName()))
             .onErrorResume(IllegalArgumentException.class, e ->
-                Mono.just(McpToolResult.error("INVALID_ARGUMENT", e.getMessage())));
+                Mono.just(McpToolResult.error("INVALID_ARGUMENT", e.getMessage())))
+            // HALO-177：DB/系统故障不原样上抛，返回结构化系统错误
+            .onErrorResume(error -> {
+                org.slf4j.LoggerFactory.getLogger(SubmissionMcpToolProvider.class)
+                    .error("MCP 采纳投稿系统异常: name={}", name, error);
+                return Mono.just(McpToolResult.error("INTERNAL_ERROR",
+                    "采纳失败，服务端处理异常，请稍后重试"));
+            });
     }
 
     Mono<McpToolResult> doDone(Map<String, Object> args) {
@@ -374,7 +393,8 @@ public class SubmissionMcpToolProvider implements McpToolProvider {
                     return Mono.error(() -> new McpToolException("INVALID_ARGUMENT",
                         "Submission has no spec."));
                 }
-                if ("APPROVING".equals(spec.getStatus())) {
+                if ("APPROVING".equals(spec.getStatus())
+                    && !SubmissionAcceptService.isApprovingLeaseExpired(submission)) {
                     return Mono.error(() -> new McpToolException("INVALID_ARGUMENT",
                         "This submission is being accepted right now. Try again later."));
                 }
@@ -410,7 +430,8 @@ public class SubmissionMcpToolProvider implements McpToolProvider {
                     return Mono.error(() -> new McpToolException("INVALID_ARGUMENT",
                         "Submission has no spec."));
                 }
-                if ("APPROVING".equals(spec.getStatus())) {
+                if ("APPROVING".equals(spec.getStatus())
+                    && !SubmissionAcceptService.isApprovingLeaseExpired(submission)) {
                     return Mono.error(() -> new McpToolException("INVALID_ARGUMENT",
                         "This submission is being accepted right now. Try again later."));
                 }

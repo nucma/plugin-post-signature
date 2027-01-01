@@ -35,15 +35,13 @@ public class SubmissionController {
     @GetMapping
     public Mono<String> submit(Model model, ServerWebExchange exchange) {
         model.addAttribute("pluginName", "PluginPostSignature");
-        // 收稿邮箱走后台设置（settings.yaml 可配），读取失败回退默认值。
+        // 收稿邮箱走后台设置（settings.yaml），未配置时不写入 submitEmail，页面不展示写死邮箱（HALO-092）。
         return mailNotifier.receiveEmail()
-            .defaultIfEmpty(SubmissionMailNotifier.DEFAULT_RECEIVE_EMAIL)
-            .map(email -> {
-                model.addAttribute("submitEmail", email);
+            .doOnNext(email -> model.addAttribute("submitEmail", email))
+            .then(Mono.defer(() -> {
                 model.addAttribute(ModelConst.TEMPLATE_ID, TEMPLATE_ID_VALUE);
                 return templateNameResolver.resolveTemplateNameOrDefault(exchange,
                     TEMPLATE_NAME);
-            })
-            .flatMap(mono -> mono);
+            }));
     }
 }

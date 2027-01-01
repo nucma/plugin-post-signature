@@ -135,12 +135,19 @@ class ReviewTokensTest {
     }
 
     @Test
-    @DisplayName("HALO-168：新哈希令牌注解中携带旧形态令牌访问时给出 LEGACY 指引")
-    void oldLinkAgainstHashedSubmissionReturnsLegacy() {
+    @DisplayName("HALO-168/095：任意 43 位错令牌只报 MISMATCH；开关切换纪元号递增后旧令牌永久失效")
+    void arbitraryLegacyShapedTokenIsMismatchAndEpochInvalidatesOldTokens() {
         var submission = submission("sub-legacy-2");
-        ReviewTokens.assign(submission, Instant.now(), Duration.ofDays(7));
-        assertThat(ReviewTokens.verify(submission, ReviewTokens.newToken(), Instant.now()))
-            .isEqualTo(ReviewTokens.Verdict.LEGACY);
+        ReviewTokens.assign(submission, Instant.now(), Duration.ofDays(7), 1);
+        assertThat(ReviewTokens.verify(submission, ReviewTokens.newToken(), Instant.now(), 1))
+            .isEqualTo(ReviewTokens.Verdict.MISMATCH);
+        assertThat(ReviewTokens.verify(submission, ReviewTokens.newToken(), Instant.now(), 2))
+            .isEqualTo(ReviewTokens.Verdict.MISMATCH);
+        var token = ReviewTokens.assign(submission, Instant.now(), Duration.ofDays(7), 2);
+        assertThat(ReviewTokens.verify(submission, token, Instant.now(), 2))
+            .isEqualTo(ReviewTokens.Verdict.OK);
+        assertThat(ReviewTokens.verify(submission, token, Instant.now(), 3))
+            .isEqualTo(ReviewTokens.Verdict.EXPIRED);
     }
 
     private static Submission submission(String name) {

@@ -31,6 +31,9 @@ final class ReviewTokens {
     /** 到期时间（epoch millis）。 */
     static final String ANNO_EXPIRES = "nucma.cn/review-token-exp";
 
+    /** 签发时的快捷审核配置纪元号：开关切换即递增，旧令牌永久失效（HALO-095）。 */
+    static final String ANNO_EPOCH = "nucma.cn/review-token-epoch";
+
     /** 审核人标识，只用于追溯，不参与鉴权。 */
     static final String ANNO_REVIEWED_BY = "nucma.cn/reviewed-by";
 
@@ -61,10 +64,15 @@ final class ReviewTokens {
      * 给投稿签发一个新令牌（覆盖旧的），只改内存对象，落库由调用方负责。
      */
     static String assign(Submission submission, Instant now, Duration ttl) {
+        return assign(submission, now, ttl, 1);
+    }
+
+    static String assign(Submission submission, Instant now, Duration ttl, int epoch) {
         var token = newToken();
         var annotations = mutableAnnotationsOf(submission);
         annotations.put(ANNO_TOKEN, hashOf(token));
         annotations.put(ANNO_EXPIRES, String.valueOf(now.plus(ttl).toEpochMilli()));
+        annotations.put(ANNO_EPOCH, String.valueOf(epoch));
         return token;
     }
 
@@ -112,6 +120,7 @@ final class ReviewTokens {
         if (isLegacyPlaintext(annotations.get(ANNO_TOKEN))) {
             annotations.remove(ANNO_TOKEN);
             annotations.remove(ANNO_EXPIRES);
+            annotations.remove(ANNO_EPOCH);
             removed = true;
         }
         return removed;
@@ -160,7 +169,12 @@ final class ReviewTokens {
      * 「猜中了名字」和「猜中了令牌」。</p>
      */
     static Verdict verify(Submission submission, String presented, Instant now) {
-        var annotations = submission == null ? null : submission.getMetadata().getAnnotations();
+        return verify(submission, presented, now, 1);
+    }
+
+    static Verdict verify(Submission submission, String presented, Instant now, int currentEpoch) {
+        var annotations = submission == null || submission.getMetadata() == null
+            ? null : submission.getMetadata().getAnnotations();
         var expected = annotations == null ? null : annotations.get(ANNO_TOKEN);
         if (StringUtils.isBlank(expected)) {
             return Verdict.MISSING;
@@ -171,9 +185,21 @@ final class ReviewTokens {
         }
         if (StringUtils.isBlank(presented)
             || !constantTimeEquals(expected, hashOf(presented.trim()))) {
-            // 注解已是新哈希，但访问者携带旧版 43 位明文令牌 → 给出可操作的重发指引。
-            return isLegacyPlaintext(presented.trim())
-                ? Verdict.LEGACY : Verdict.MISMATCH;
+            // 只有注解本身仍是历史明文才报 LEGACY；任意 43 位错令牌一律 MISMATCH（HALO-168）
+            return Verdict.MISMATCH;
+        }
+        var tokenEpoch = annotations.get(ANNO_EPOCH);
+        if (StringUtils.isNotBlank(tokenEpoch)) {
+            try {
+                if (Integer.parseInt(tokenEpoch.trim()) != currentEpoch) {
+                    return Verdict.EXPIRED;
+                }
+            } catch (NumberFormatException ex) {
+                return Verdict.EXPIRED;
+            }
+        } else if (currentEpoch > 1) {
+            // 旧令牌无纪元号，开关切换后一律失效
+            return Verdict.EXPIRED;
         }
         var expires = annotations.get(ANNO_EXPIRES);
         if (StringUtils.isBlank(expires)) {

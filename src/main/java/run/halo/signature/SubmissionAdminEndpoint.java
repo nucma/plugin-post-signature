@@ -67,6 +67,11 @@ public class SubmissionAdminEndpoint implements CustomEndpoint {
                 builder -> builder.operationId("ReopenSubmission")
                     .description("Move a submission back to pending without notifying (admin)")
                     .tag(tag))
+            .POST("/submissions/{name}/resend-review", this::resendReview,
+                builder -> builder.operationId("ResendReviewMail")
+                    .description("Resend the new-submission notification so a fresh review link "
+                        + "is issued (admin, HALO-168)")
+                    .tag(tag))
             .build();
     }
 
@@ -172,7 +177,8 @@ public class SubmissionAdminEndpoint implements CustomEndpoint {
                 if (spec == null) {
                     return Mono.error(new IllegalArgumentException("投稿数据异常"));
                 }
-                if ("APPROVING".equals(spec.getStatus())) {
+                if ("APPROVING".equals(spec.getStatus())
+                    && !SubmissionAcceptService.isApprovingLeaseExpired(submission)) {
                     return Mono.error(new IllegalArgumentException(
                         "该投稿正在被采纳处理中，请稍后再试"));
                 }
@@ -214,7 +220,8 @@ public class SubmissionAdminEndpoint implements CustomEndpoint {
                 if (spec == null) {
                     return Mono.error(new IllegalArgumentException("投稿数据异常"));
                 }
-                if ("APPROVING".equals(spec.getStatus())) {
+                if ("APPROVING".equals(spec.getStatus())
+                    && !SubmissionAcceptService.isApprovingLeaseExpired(submission)) {
                     return Mono.error(new IllegalArgumentException(
                         "该投稿正在被采纳处理中，请稍后再试"));
                 }
@@ -233,6 +240,40 @@ public class SubmissionAdminEndpoint implements CustomEndpoint {
                 return ServerResponse.status(500)
                     .contentType(MediaType.APPLICATION_JSON)
                     .bodyValue(new ErrorResponse("操作失败，请稍后重试"));
+            });
+    }
+
+    /**
+     * 重发新投稿通知邮件（HALO-168）：给升级前旧明文链接失效、或原通知邮件丢失的投稿
+     * 重新签发一次快捷审核链接，使「后台重新发送」指引有真实入口。
+     */
+    private Mono<ServerResponse> resendReview(ServerRequest request) {
+        var name = request.pathVariable("name");
+        return client.fetch(Submission.class, name)
+            .switchIfEmpty(Mono.error(new IllegalArgumentException("投稿不存在或已被删除")))
+            .flatMap(submission -> {
+                if (!"PENDING".equals(submission.getSpec() == null
+                    ? null : submission.getSpec().getStatus())) {
+                    return Mono.error(new IllegalArgumentException(
+                        "仅待处理（PENDING）的投稿可以重发审核邮件"));
+                }
+                return mailNotifier.resendNewNotification(submission)
+                    .flatMap(dispatched -> dispatched
+                        ? Mono.just(name)
+                        : Mono.<String>error(new IllegalArgumentException(
+                            "未配置收稿邮箱 / 管理员抄送邮箱，无法发送审核邮件")));
+            })
+            .flatMap(ignored -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new java.util.LinkedHashMap<String, Object>(
+                    java.util.Map.of("name", name, "resent", true))))
+            .onErrorResume(IllegalArgumentException.class, e -> ServerResponse.badRequest()
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(new ErrorResponse(e.getMessage())))
+            .onErrorResume(error -> {
+                log.error("重发审核邮件失败", error);
+                return ServerResponse.status(500)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(new ErrorResponse("重发失败，请稍后重试"));
             });
     }
 

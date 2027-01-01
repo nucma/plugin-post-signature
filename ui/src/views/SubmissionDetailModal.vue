@@ -11,7 +11,7 @@ const props = defineProps<{
   onChanged: () => void;
 }>();
 
-const { can } = useUiPermissions();
+const { can, error: permissionsError, reload: reloadPermissions } = useUiPermissions();
 const canManage = computed(() => can("plugin:signature:submission:manage"));
 
 /** 推荐链接协议白名单（HALO-104）：只允许 http(s)，非 http(s) 一律不渲染成可点击链接。 */
@@ -137,6 +137,13 @@ async function doReject() {
     @close="close"
   >
     <div class="submission-detail">
+      <div
+        v-if="permissionsError"
+        class=":uno: flex items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-800 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200"
+      >
+        <span>权限信息读取失败，管理操作按钮暂不可见</span>
+        <VButton size="sm" type="secondary" @click="reloadPermissions">重试</VButton>
+      </div>
       <div class="submission-detail__meta">
         <div class="submission-detail__meta-item">
           <span class="label">署名</span>

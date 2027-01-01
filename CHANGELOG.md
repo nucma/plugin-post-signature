@@ -4,6 +4,16 @@
 
 ---
 
+## 0.0.23 · 2027-01-01（第四轮复检总表 · 投稿侧清零）
+
+*影响面：投稿视图与审核权限、采纳草稿与同名文章、验证码桶与 ConfigMap CAS、投稿后台 UI；投稿与划线数据零迁移。*
+- 【高】`SubmissionViewEndpoint` 端点内显式 `RoleService` 鉴权，匿名/无角色 403；管理端可见完整 `contact`，公开/只读视图打码；空值构造安全。
+- 【高】`SubmissionPublicEndpoint` 验证码桶级 `AtomicInteger` 仅计目标码失败、不连坐；`tryAcquire` 有界异步重试并把发信移出锁外；冷却期保留空桶并清理发信失败空桶、限制 `MAX_CODE_BUCKETS`；ConfigMap CAS claim 实现跨实例原子声明与查重。
+- 【中】`SubmissionAcceptService` 孤儿清理只删未发布/未人工编辑且指纹匹配的草稿，条件删除前重取校验 claim，撞名自动加 `-2..-20` 后缀绝不覆盖已有文章。
+- 【中】`HighlightsEndpoint` GET 校验错误短路 400 不再吞成空完成，正文上界只取 release 快照且缺失 fail-closed，列表返回分页对象并兼容旧数组形状。
+- 【中】`SubmissionMailNotifier` 一次性迁移存量 ConfigMap 旧默认邮箱并落标记，仅当前令牌仍为本次签发哈希才恢复，configStatus 单次快照不可被 ConfigMap 伪造；`HighlightSplitCleaner` 加 `stopped` 守卫、排队补跑与有界并发。
+- 【小】`SubmissionList.vue` 修复刷新按钮把事件当 `seq` 传入，单一 watcher + 请求序号守卫、空页自动回退；UI 产物迁至 `src/main/resources/ui` 并补 `verifyUiArtifact` 任务依赖；后端 87 个单测与构建全通过。
+
 ## 0.0.22 · 2027-01-01（第三轮复检总表 · 投稿侧清零）
 
 *影响面：投稿审核令牌与权限视图、验证码与邮箱校验、划线列表分页与索引、通知模板与后台 UI；投稿与划线数据零迁移。*

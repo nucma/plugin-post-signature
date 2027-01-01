@@ -89,10 +89,11 @@ public class SubmissionReviewEndpoint implements CustomEndpoint {
         return requireQuickReview(() -> doConfirmPage(request));
     }
 
-    /** 上次批量作废旧审核令牌的时间，防止匿名请求反复触发全量扫描。 */
-    private volatile long lastTokenPurgeAt = 0;
-
-    /** 邮件快捷审核开关：关闭后已发出的审核链接一律拒绝并批量作废，重开也不复活旧链接（HALO-095）。 */
+    /**
+     * 邮件快捷审核开关：关闭后匿名访问直接 403，绝不触发全量扫描/逐条写库（HALO-261）。
+     * 旧令牌的作废由配置切换时的纪元号递增完成（见 SubmissionMailNotifier.quickReviewEpoch），
+     * 关闭再打开后旧链接依然失效（HALO-095），无需在匿名请求路径上写库。
+     */
     private Mono<ServerResponse> requireQuickReview(java.util.function.Supplier<Mono<ServerResponse>> next) {
         Mono<SubmissionMailNotifier.SubmissionConfig> cfgMono = mailNotifier.submissionConfig();
         if (cfgMono == null) {
@@ -102,30 +103,8 @@ public class SubmissionReviewEndpoint implements CustomEndpoint {
             .defaultIfEmpty(quickReviewClosedConfig())
             .flatMap(cfg -> cfg != null && cfg.isMailQuickReview()
                 ? next.get()
-                : purgeQuickReviewTokens()
-                    .then(render(403, ReviewPages.result(false, "快捷审核已关闭",
-                        "管理员已关闭邮件快捷审核，请到后台处理投稿。", consoleLink()))));
-    }
-
-    /** 关闭开关时把所有残留的审核令牌抹掉：之后即使重新打开开关，旧链接也不能再审核。 */
-    private Mono<Void> purgeQuickReviewTokens() {
-        long now = System.currentTimeMillis();
-        if (now - lastTokenPurgeAt < java.time.Duration.ofMinutes(1).toMillis()) {
-            return Mono.empty();
-        }
-        lastTokenPurgeAt = now;
-        return client.listAll(Submission.class, new run.halo.app.extension.ListOptions(),
-                org.springframework.data.domain.Sort.unsorted())
-            .filter(ReviewTokens::hasToken)
-            .flatMap(submission -> {
-                ReviewTokens.clear(submission);
-                return client.update(submission).onErrorResume(error -> Mono.empty());
-            })
-            .then()
-            .onErrorResume(error -> {
-                log.warn("批量作废快捷审核令牌失败: {}", error.toString());
-                return Mono.empty();
-            });
+                : render(403, ReviewPages.result(false, "快捷审核已关闭",
+                    "管理员已关闭邮件快捷审核，请到后台处理投稿。", consoleLink())));
     }
 
     private static SubmissionMailNotifier.SubmissionConfig quickReviewClosedConfig() {
@@ -141,7 +120,8 @@ public class SubmissionReviewEndpoint implements CustomEndpoint {
         return load(name)
             .flatMap(submission -> {
                 var status = statusOf(submission);
-                var verdict = ReviewTokens.verify(submission, token, Instant.now());
+                var verdict = ReviewTokens.verify(submission, token, Instant.now(),
+                    mailNotifier.quickReviewEpoch());
                 if (verdict != ReviewTokens.Verdict.OK) {
                     if (!"PENDING".equals(status)) {
                         // 令牌已随处理被消费掉，但这篇确实处理过了：管理员点旧邮件里的
@@ -190,7 +170,8 @@ public class SubmissionReviewEndpoint implements CustomEndpoint {
                 return load(name)
                     .flatMap(submission -> {
                         var status = statusOf(submission);
-                        var verdict = ReviewTokens.verify(submission, token, Instant.now());
+                        var verdict = ReviewTokens.verify(submission, token, Instant.now(),
+                    mailNotifier.quickReviewEpoch());
                         if (verdict != ReviewTokens.Verdict.OK) {
                             if (!"PENDING".equals(status)) {
                                 return alreadyProcessed(status);
@@ -301,10 +282,12 @@ public class SubmissionReviewEndpoint implements CustomEndpoint {
         return switch (verdict) {
             case MISSING -> "这个审核链接已经失效——它可能已经被使用过，"
                 + "或者稿件重新发信后换了新链接。请到后台处理。";
-            case MISMATCH -> "审核链接无效，请确认完整复制了邮件里的地址。";
-            case EXPIRED -> "审核链接已过期。请到后台处理，或重新触发一次通知邮件。";
+            case MISMATCH -> "审核链接无效，请确认完整复制了邮件里的地址；"
+                + "若是升级前的旧链接，请到后台「投稿管理」点「重发审核邮件」获取新链接。";
+            case EXPIRED -> "审核链接已过期或快捷审核开关曾关闭，旧链接已作废。"
+                + "请到后台处理，或在「投稿管理」点「重发审核邮件」。";
             case LEGACY -> "这是升级前的旧版审核链接，已随令牌哈希迁移失效。"
-                + "请到后台「投稿管理」重新发送新投稿通知，使用新链接审核，或直接在后台处理。";
+                + "请到后台「投稿管理」点「重发审核邮件」获取新链接，或直接在后台处理。";
             case OK -> "";
         };
     }
