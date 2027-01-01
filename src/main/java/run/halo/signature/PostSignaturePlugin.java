@@ -31,14 +31,18 @@ public class PostSignaturePlugin extends BasePlugin {
 
     private final SchemeManager schemeManager;
     private final HighlightSplitCleaner highlightSplitCleaner;
+    private final SubmissionMailNotifier mailNotifier;
     /** 启动时异步清理任务的句柄，stop 时必须取消，避免停用/卸载后继续删改数据。 */
     private volatile reactor.core.Disposable cleanupTask;
+    /** 维护任务（历史明文令牌 / 过期订阅清理）句柄。 */
+    private volatile reactor.core.Disposable maintenanceTask;
 
     public PostSignaturePlugin(PluginContext pluginContext, SchemeManager schemeManager,
-        HighlightSplitCleaner highlightSplitCleaner) {
+        HighlightSplitCleaner highlightSplitCleaner, SubmissionMailNotifier mailNotifier) {
         super(pluginContext);
         this.schemeManager = schemeManager;
         this.highlightSplitCleaner = highlightSplitCleaner;
+        this.mailNotifier = mailNotifier;
     }
 
     @Override
@@ -52,6 +56,11 @@ public class PostSignaturePlugin extends BasePlugin {
             indexSpecs.add(IndexSpecs.<Highlight, String>single("spec.text", String.class)
                 .indexFunc(highlight -> highlight.getSpec() == null
                     ? null : trimToNull(highlight.getSpec().getText())));
+            // 分页排序字段 spec.start 建索引；历史记录 start=null 统一归 0，排序稳定（HALO-227）
+            indexSpecs.add(IndexSpecs.<Highlight, Integer>single("spec.start", Integer.class)
+                .indexFunc(highlight -> highlight.getSpec() == null
+                    || highlight.getSpec().getStart() == null
+                    ? 0 : highlight.getSpec().getStart()));
         });
         // 投稿按 status / source / contact 建索引：后台按状态筛选、按来源过滤、
         // 以及「同一邮箱 PENDING 去重」都依赖这几列。
@@ -75,6 +84,16 @@ public class PostSignaturePlugin extends BasePlugin {
             .subscribeOn(Schedulers.boundedElastic())
             .subscribe(result -> log.info("划线去重任务完成：{}", result),
                 error -> log.warn("划线去重任务失败（不影响插件运行）", error));
+
+        var previousMaintenance = maintenanceTask;
+        if (previousMaintenance != null && !previousMaintenance.isDisposed()) {
+            previousMaintenance.dispose();
+        }
+        maintenanceTask = reactor.core.publisher.Mono.whenDelayError(
+                mailNotifier.cleanupLegacyReviewTokens(),
+                mailNotifier.cleanupStaleSubscriptions())
+            .subscribeOn(Schedulers.boundedElastic())
+            .subscribe(null, error -> log.warn("启动维护任务失败（不影响插件运行）", error));
     }
 
     private static String trimToNull(String value) {
@@ -89,8 +108,14 @@ public class PostSignaturePlugin extends BasePlugin {
     public void stop() {
         var task = cleanupTask;
         cleanupTask = null;
+        highlightSplitCleaner.stop();
         if (task != null && !task.isDisposed()) {
             task.dispose();
+        }
+        var maintenance = maintenanceTask;
+        maintenanceTask = null;
+        if (maintenance != null && !maintenance.isDisposed()) {
+            maintenance.dispose();
         }
         schemeManager.unregister(Scheme.buildFromType(Highlight.class));
         schemeManager.unregister(Scheme.buildFromType(Submission.class));

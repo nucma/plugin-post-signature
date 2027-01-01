@@ -2,6 +2,7 @@ import { axiosInstance } from "@halo-dev/api-client";
 import type { Submission, SubmissionList } from "@/types/submission";
 
 const BASE_URL = "/apis/signature.plugin.halo.run/v1alpha1/submissions";
+const VIEW_URL = "/apis/api.plugin.halo.run/v1alpha1/plugins/PluginPostSignature";
 
 export interface SubmissionQuery {
   page: number;
@@ -10,20 +11,36 @@ export interface SubmissionQuery {
 }
 
 /**
- * 分页查询投稿列表；status 走服务端 fieldSelector 真筛选，total 随之变化（HALO-101）。
+ * 分页查询投稿脱敏视图；status 走服务端筛选，total 随之变化（HALO-091/101）。
+ * 只读角色无标准 CRUD 读取权限，改走 submissions-view（不含 IP、注解与原始联系方式）。
  */
 export async function listSubmissions(
   query: SubmissionQuery
 ): Promise<SubmissionList> {
   const params: Record<string, string | number> = {
-    page: query.page - 1, // Halo 分页从 0 开始
+    page: query.page, // Halo PageRequestImpl 页码从 1 开始
     size: query.size,
   };
   if (query.status) {
-    params.fieldSelector = `spec.status=${query.status}`;
+    params.status = query.status;
   }
-  const { data } = await axiosInstance.get(BASE_URL, { params });
+  const { data } = await axiosInstance.get(`${VIEW_URL}/submissions-view`, { params });
   return data as SubmissionList;
+}
+
+export interface SubmissionConfigStatus {
+  submitByWeb: boolean;
+  submitByEmail: boolean;
+  notifySubmitter: boolean;
+  mailQuickReview: boolean;
+  staffMailConfigured: boolean;
+  configReadFailed: boolean;
+}
+
+/** 后台投稿配置状态，用于提示未配置收稿邮箱 / 设置读取失败（HALO-092/175）。 */
+export async function getSubmissionStatus(): Promise<SubmissionConfigStatus> {
+  const { data } = await axiosInstance.get(`${VIEW_URL}/submission-status`);
+  return data as SubmissionConfigStatus;
 }
 
 /**

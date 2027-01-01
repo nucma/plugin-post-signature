@@ -16,14 +16,16 @@ import {
 } from "@halo-dev/components";
 import {
   deleteSubmission,
+  getSubmissionStatus,
   listSubmissions,
   updateSubmissionStatus,
+  type SubmissionConfigStatus,
 } from "@/api/submissions";
 import type { Submission } from "@/types/submission";
 import { useUiPermissions } from "@/composables/use-ui-permissions";
 import SubmissionDetailModal from "./SubmissionDetailModal.vue";
 
-const { can } = useUiPermissions();
+const { can, error: permissionsError, reload: reloadPermissions } = useUiPermissions();
 const canManage = () => can("plugin:signature:submission:manage");
 
 const page = ref(1);
@@ -32,6 +34,9 @@ const total = ref(0);
 const items = ref<Submission[]>([]);
 const loading = ref(false);
 const statusFilter = ref<string | undefined>(undefined);
+const configStatus = ref<SubmissionConfigStatus | undefined>(undefined);
+/** 请求序号守卫：慢响应不得覆盖更新的筛选结果（HALO-231）。 */
+let requestSeq = 0;
 
 const detail = ref<Submission | undefined>(undefined);
 
@@ -93,33 +98,50 @@ function sourceText(source?: string): string {
   return source === "email" ? "邮箱投稿" : "网站投稿";
 }
 
-async function fetchList() {
+async function fetchList(seq = ++requestSeq) {
   loading.value = true;
   try {
-    // 状态筛选交给后端 fieldSelector，total 与列表口径一致，翻页不再跳变（HALO-101）
+    // 状态筛选交给后端，total 与列表口径一致，翻页不再跳变（HALO-101）
     const data = await listSubmissions({
       page: page.value,
       size: size.value,
       status: statusFilter.value,
     });
-    items.value = data.items || [];
-    total.value = data.total || 0;
+    if (seq !== requestSeq) return;
+    const list = data.items || [];
+    const count = data.total || 0;
+    // 处理完当前页最后一条后 total>0 但 items 为空：自动回退到有效末页（HALO-231）
+    if (count > 0 && list.length === 0 && page.value > 1) {
+      page.value = Math.max(1, Math.ceil(count / size.value));
+      return;
+    }
+    items.value = list;
+    total.value = count;
   } catch (error) {
+    if (seq !== requestSeq) return;
     console.error("加载投稿列表失败", error);
     Toast.error("加载投稿列表失败，请稍后重试");
   } finally {
-    loading.value = false;
+    if (seq === requestSeq) loading.value = false;
   }
 }
 
-watch([page, size, statusFilter], fetchList);
-watch(statusFilter, () => {
-  if (page.value !== 1) {
-    page.value = 1;
-  }
-});
+// 单一 watcher + 请求序号守卫，避免「改筛选」时 page 与 statusFilter 两次触发竞态（HALO-231）
+watch([page, size, statusFilter], () => fetchList());
 
-onMounted(fetchList);
+function selectStatus(status?: string) {
+  page.value = 1;
+  statusFilter.value = status;
+}
+
+onMounted(() => {
+  fetchList();
+  getSubmissionStatus()
+    .then((status) => {
+      configStatus.value = status;
+    })
+    .catch((error) => console.error("读取投稿配置状态失败", error));
+});
 
 async function markDone(submission: Submission) {
   try {
@@ -179,6 +201,25 @@ function closeDetail() {
     </VPageHeader>
 
     <div class="gn-submissions :uno: space-y-4 p-4">
+      <!-- 权限读取失败时给出明确重试入口，不静默隐藏管理按钮（HALO-231） -->
+      <div
+        v-if="permissionsError"
+        class=":uno: flex items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-800 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200"
+      >
+        <span>权限信息读取失败，管理操作按钮暂不可见</span>
+        <VButton size="sm" type="secondary" @click="reloadPermissions">重试</VButton>
+      </div>
+
+      <!-- 未配置收稿邮箱 / 设置读取失败提示（HALO-092/175） -->
+      <div
+        v-if="configStatus && (configStatus.configReadFailed || !configStatus.staffMailConfigured)"
+        class=":uno: rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-800 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200"
+      >
+        {{ configStatus.configReadFailed
+          ? "投稿设置读取失败，已按 fail-closed 关闭投稿与通知，请检查插件设置配置。"
+          : "未配置收稿邮箱 / 管理员抄送邮箱，新投稿不会发送站长通知邮件，请在插件「投稿」设置中填写本站邮箱。" }}
+      </div>
+
       <!-- 状态说明 + 筛选 -->
       <div class=":uno: flex flex-col gap-3 rounded-xl border border-gray-200 bg-white p-4 dark:border-gray-700 dark:bg-gray-800 md:flex-row md:items-center md:justify-between">
         <div class=":uno: flex items-center gap-2 text-sm text-gray-600 dark:text-gray-300">
@@ -198,7 +239,7 @@ function closeDetail() {
                 v-for="opt in statusOptions"
                 :key="String(opt.value)"
                 :selected="statusFilter === opt.value"
-                @click="statusFilter = opt.value"
+                @click="selectStatus(opt.value)"
               >
                 <span class=":uno: whitespace-nowrap">{{ opt.label }}</span>
               </VDropdownItem>

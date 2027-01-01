@@ -12,6 +12,7 @@ target/
 
 # 前端构建生成物：由 Gradle 关联的 UI 构建任务重新生成，不入库
 /src/main/resources/console/
+/src/main/resources/ui/
 /src/main/resources/fonts/
 
 # IDE files

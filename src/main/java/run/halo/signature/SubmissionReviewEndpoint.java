@@ -89,7 +89,10 @@ public class SubmissionReviewEndpoint implements CustomEndpoint {
         return requireQuickReview(() -> doConfirmPage(request));
     }
 
-    /** 邮件快捷审核开关：关闭后已发出的审核链接一律拒绝，不能再改动投稿状态。 */
+    /** 上次批量作废旧审核令牌的时间，防止匿名请求反复触发全量扫描。 */
+    private volatile long lastTokenPurgeAt = 0;
+
+    /** 邮件快捷审核开关：关闭后已发出的审核链接一律拒绝并批量作废，重开也不复活旧链接（HALO-095）。 */
     private Mono<ServerResponse> requireQuickReview(java.util.function.Supplier<Mono<ServerResponse>> next) {
         Mono<SubmissionMailNotifier.SubmissionConfig> cfgMono = mailNotifier.submissionConfig();
         if (cfgMono == null) {
@@ -99,8 +102,30 @@ public class SubmissionReviewEndpoint implements CustomEndpoint {
             .defaultIfEmpty(quickReviewClosedConfig())
             .flatMap(cfg -> cfg != null && cfg.isMailQuickReview()
                 ? next.get()
-                : render(403, ReviewPages.result(false, "快捷审核已关闭",
-                    "管理员已关闭邮件快捷审核，请到后台处理投稿。", consoleLink())));
+                : purgeQuickReviewTokens()
+                    .then(render(403, ReviewPages.result(false, "快捷审核已关闭",
+                        "管理员已关闭邮件快捷审核，请到后台处理投稿。", consoleLink()))));
+    }
+
+    /** 关闭开关时把所有残留的审核令牌抹掉：之后即使重新打开开关，旧链接也不能再审核。 */
+    private Mono<Void> purgeQuickReviewTokens() {
+        long now = System.currentTimeMillis();
+        if (now - lastTokenPurgeAt < java.time.Duration.ofMinutes(1).toMillis()) {
+            return Mono.empty();
+        }
+        lastTokenPurgeAt = now;
+        return client.listAll(Submission.class, new run.halo.app.extension.ListOptions(),
+                org.springframework.data.domain.Sort.unsorted())
+            .filter(ReviewTokens::hasToken)
+            .flatMap(submission -> {
+                ReviewTokens.clear(submission);
+                return client.update(submission).onErrorResume(error -> Mono.empty());
+            })
+            .then()
+            .onErrorResume(error -> {
+                log.warn("批量作废快捷审核令牌失败: {}", error.toString());
+                return Mono.empty();
+            });
     }
 
     private static SubmissionMailNotifier.SubmissionConfig quickReviewClosedConfig() {
@@ -278,6 +303,8 @@ public class SubmissionReviewEndpoint implements CustomEndpoint {
                 + "或者稿件重新发信后换了新链接。请到后台处理。";
             case MISMATCH -> "审核链接无效，请确认完整复制了邮件里的地址。";
             case EXPIRED -> "审核链接已过期。请到后台处理，或重新触发一次通知邮件。";
+            case LEGACY -> "这是升级前的旧版审核链接，已随令牌哈希迁移失效。"
+                + "请到后台「投稿管理」重新发送新投稿通知，使用新链接审核，或直接在后台处理。";
             case OK -> "";
         };
     }

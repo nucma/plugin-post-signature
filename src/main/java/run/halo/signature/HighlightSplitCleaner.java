@@ -60,28 +60,25 @@ public class HighlightSplitCleaner {
 
     /** 同一进程内防止插件重复启动导致任务并发执行。 */
     private final AtomicBoolean running = new AtomicBoolean(false);
+    /** 插件 stop 时置位：已完成的分页循环不再派发任何删改（HALO-099）。 */
+    private final AtomicBoolean stopped = new AtomicBoolean(false);
+
+    /** 插件停用/卸载时调用，立即阻止后续批次的删改派发。 */
+    public void stop() {
+        stopped.set(true);
+    }
 
     /**
      * 执行一次去重。第二次运行应当零改动（幂等）。
+     * 按页取实体而非 listAllNames + 逐条 fetch，消除 N+1 与全量内存尖峰（HALO-099）。
      */
     public Mono<CleanupResult> runOnce() {
-        if (!running.compareAndSet(false, true)) {
-            log.info("划线去重任务已在执行，跳过本次触发");
+        if (stopped.get() || !running.compareAndSet(false, true)) {
+            log.info("划线去重任务已停止或正在执行，跳过本次触发");
             return Mono.just(CleanupResult.zero());
         }
-        // 先快照名称再按名取实体（HALO-174）：清理过程中会删记录，直接用流式 listAll
-        // 与删除交错时 offset/游标可能漏项；名称列表体积小，先快照可保证不漏清。
-        return client.listAllNames(Highlight.class, new ListOptions(), Sort.unsorted())
-            .buffer(CLEAN_BATCH_SIZE)
-            .concatMap(batch -> Flux.fromIterable(batch)
-                .concatMap(name -> client.fetch(Highlight.class, name)
-                    // 并发已被删掉的记录直接跳过
-                    .onErrorResume(error -> Mono.empty()))
-                .filter(HighlightSplitCleaner::mergeable)
-                .collectList()
-                .flatMap(loaded -> loaded.isEmpty() ? Mono.just(CleanupResult.zero())
-                    : cleanBatch(loaded)))
-            .reduce(CleanupResult.zero(), CleanupResult::plus)
+        stopped.set(false);
+        return scanAfter(null, 0)
             .doOnSuccess(result -> {
                 if (!result.isNoop()) {
                     log.info("划线去重完成：{}", result);
@@ -89,6 +86,35 @@ public class HighlightSplitCleaner {
             })
             .doOnError(error -> log.warn("划线去重任务失败（不影响插件运行）", error))
             .doFinally(signal -> running.set(false));
+    }
+
+    /** 以 metadata.name 为游标逐页分页扫描：删除不会让游标左移漏项，也不是全量 listAll（HALO-099）。 */
+    private Mono<CleanupResult> scanAfter(String cursor, int scannedBatches) {
+        if (stopped.get() || scannedBatches >= 10_000) {
+            return Mono.just(CleanupResult.zero());
+        }
+        var options = cursor == null
+            ? new ListOptions()
+            : ListOptions.builder()
+                .andQuery(run.halo.app.extension.index.query.Queries.greaterThan(
+                    "metadata.name", cursor))
+                .build();
+        return client.listBy(Highlight.class, options,
+                run.halo.app.extension.PageRequestImpl.of(1, CLEAN_BATCH_SIZE,
+                    Sort.by(Sort.Order.asc("metadata.name"))))
+            .flatMap(result -> {
+                var items = result.getItems() == null ? List.<Highlight>of() : result.getItems();
+                if (items.isEmpty() || stopped.get()) {
+                    return Mono.just(CleanupResult.zero());
+                }
+                var last = items.get(items.size() - 1).getMetadata().getName();
+                var mergeable = items.stream().filter(HighlightSplitCleaner::mergeable).toList();
+                return cleanBatch(mergeable)
+                    .flatMap(batchResult -> items.size() < CLEAN_BATCH_SIZE
+                        ? Mono.just(batchResult)
+                        : scanAfter(last, scannedBatches + 1).map(batchResult::plus));
+            })
+            .defaultIfEmpty(CleanupResult.zero());
     }
 
     private Mono<CleanupResult> cleanBatch(List<Highlight> batch) {
