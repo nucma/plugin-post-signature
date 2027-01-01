@@ -240,8 +240,9 @@ async function doReject() {
 :global(html.dark) .submission-detail__meta-item { color: #e5e7eb; }
 .submission-detail__meta-item .label {
   font-size: 12px;
-  color: #9ca3af;
+  color: var(--halo-text-color-secondary, #9ca3af);
 }
+:global(html.dark) .submission-detail__meta-item .label { color: #9ca3af; }
 .submission-detail__content {
   padding: 12px;
   font-size: 14px;
@@ -262,7 +263,7 @@ async function doReject() {
 .submission-detail__reject-label {
   font-size: 13px;
   font-weight: 500;
-  color: #374151;
+  color: var(--halo-text-color-primary, #374151);
 }
 .submission-detail__reject-input {
   width: 100%;

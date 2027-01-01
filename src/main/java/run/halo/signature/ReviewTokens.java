@@ -79,6 +79,44 @@ final class ReviewTokens {
         annotations.remove(ANNO_EXPIRES);
     }
 
+    /** 稿件上是否仍挂着有效审核令牌注解（含历史明文）。 */
+    static boolean hasToken(Submission submission) {
+        var annotations = submission == null || submission.getMetadata() == null
+            ? null : submission.getMetadata().getAnnotations();
+        return annotations != null && StringUtils.isNotBlank(annotations.get(ANNO_TOKEN));
+    }
+
+    /**
+     * 历史版本（0.0.18 及以前）把 32 字节明文令牌直接写进注解，形态是 43 位 base64url。
+     * 升级为 SHA-256 摘要（64 位十六进制）后，旧邮件链接全部无法通过校验；
+     * 识别这种形态只用于给出「重新发信」的明确指引，绝不放行旧令牌（HALO-168）。
+     */
+    static boolean isLegacyPlaintext(String value) {
+        return value != null && value.length() == 43
+            && value.matches("[A-Za-z0-9_-]{43}");
+    }
+
+    /** 是否为哈希后的新令牌（64 位小写十六进制）。 */
+    static boolean isHashedToken(String value) {
+        return value != null && value.matches("[0-9a-f]{64}");
+    }
+
+    /** 主动清理注解中残留的历史明文令牌，避免长期滞留在存储里（HALO-168）。 */
+    static boolean scrubLegacyPlaintext(Submission submission) {
+        var annotations = submission == null || submission.getMetadata() == null
+            ? null : submission.getMetadata().getAnnotations();
+        if (annotations == null) {
+            return false;
+        }
+        boolean removed = false;
+        if (isLegacyPlaintext(annotations.get(ANNO_TOKEN))) {
+            annotations.remove(ANNO_TOKEN);
+            annotations.remove(ANNO_EXPIRES);
+            removed = true;
+        }
+        return removed;
+    }
+
     /** 记下是谁、什么时候、从哪个 IP 点的这条链接。 */
     static void markReviewed(Submission submission, String action, String ip, Instant now) {
         var annotations = mutableAnnotationsOf(submission);
@@ -110,7 +148,9 @@ final class ReviewTokens {
         /** 有令牌但对不上——篡改或旧链接。 */
         MISMATCH,
         /** 过期。 */
-        EXPIRED
+        EXPIRED,
+        /** 旧版明文令牌链接（升级后已失效，需重新发信）。 */
+        LEGACY
     }
 
     /**
@@ -125,9 +165,15 @@ final class ReviewTokens {
         if (StringUtils.isBlank(expected)) {
             return Verdict.MISSING;
         }
+        if (isLegacyPlaintext(expected)) {
+            // 存量明文令牌不作废提示以外的任何处理：哈希迁移后旧链接一律不可用。
+            return Verdict.LEGACY;
+        }
         if (StringUtils.isBlank(presented)
             || !constantTimeEquals(expected, hashOf(presented.trim()))) {
-            return Verdict.MISMATCH;
+            // 注解已是新哈希，但访问者携带旧版 43 位明文令牌 → 给出可操作的重发指引。
+            return isLegacyPlaintext(presented.trim())
+                ? Verdict.LEGACY : Verdict.MISMATCH;
         }
         var expires = annotations.get(ANNO_EXPIRES);
         if (StringUtils.isBlank(expires)) {

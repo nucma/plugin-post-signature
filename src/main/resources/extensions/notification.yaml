@@ -104,13 +104,7 @@ spec:
     - name: title
       type: string
       description: "稿件标题"
-    - name: postName
-      type: string
-      description: "生成的文章名"
-    - name: editUrl
-      type: string
-      optional: false
-      description: "文章编辑器链接"
+    # 不声明 postName / editUrl：采纳通知只给结果，不向未验证投稿邮箱暴露草稿标识与后台路径（HALO-105/225）
     - name: receiptEmail
       type: string
       description: "收件邮箱（订阅表达式按它匹配，模板可不用）"

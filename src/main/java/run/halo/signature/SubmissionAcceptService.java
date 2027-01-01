@@ -8,6 +8,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.springframework.lang.NonNull;
 import org.springframework.stereotype.Component;
 
+import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import org.springframework.data.domain.Sort;
 import run.halo.app.core.extension.User;
@@ -48,6 +49,9 @@ public class SubmissionAcceptService {
     /** APPROVING 抢占租约时间戳注解；超时未完成视为崩溃残留，可被重新抢占（HALO-163）。 */
     public static final String APPROVING_AT_ANNO = "nucma.cn/approving-at";
 
+    /** APPROVING 抢占版本号：旧采纳不得释放/覆盖新抢占（HALO-163/229）。 */
+    public static final String APPROVING_CLAIM_ANNO = "nucma.cn/approving-claim";
+
     /** APPROVING 租约：超过该时长仍停在 APPROVING 视为上次采纳崩溃，允许恢复（HALO-163）。 */
     static final Duration APPROVING_LEASE = Duration.ofMinutes(5);
 
@@ -74,7 +78,8 @@ public class SubmissionAcceptService {
     public Mono<AcceptResult> accept(String submissionName, String operator) {
         return resolveOwner(operator)
             .flatMap(owner -> claimApproving(submissionName)
-                .flatMap(submission -> {
+                .flatMap(claim -> {
+                    var submission = claim.submission();
                     final String baseName = deterministicPostName(submission.getMetadata().getName());
                     final java.util.concurrent.atomic.AtomicReference<String> postNameRef =
                         new java.util.concurrent.atomic.AtomicReference<>();
@@ -82,9 +87,9 @@ public class SubmissionAcceptService {
                         new java.util.concurrent.atomic.AtomicReference<>();
                     final java.util.concurrent.atomic.AtomicBoolean postCreated =
                         new java.util.concurrent.atomic.AtomicBoolean(false);
-                    // 撞名自动加后缀重试（HALO-205）：确定性名已被占用（上次残留/同名文章）时
-                    // 依次尝试 base-2..base-20，绝不覆盖或删除既有文章。
-                    return availablePostName(baseName, 1)
+                    // 租约过期后重新抢占：先清理上次崩溃残留的、明确属于本投稿的孤儿草稿（HALO-094/229）
+                    return (claim.recovered() ? cleanupOrphansFor(submissionName) : Mono.<Void>empty())
+                        .then(Mono.defer(() -> availablePostName(baseName, 1)))
                         .switchIfEmpty(Mono.error(new IllegalArgumentException(
                             "同名文章过多，无法自动换名采纳，请先在后台清理同名草稿后重试")))
                         .flatMap(postName -> {
@@ -95,7 +100,7 @@ public class SubmissionAcceptService {
                                     .doOnNext(snapshotRef::set)
                                     .flatMap(snapshotName -> linkPostToSnapshot(post, snapshotName))
                                     .thenReturn(postName))
-                                .flatMap(name -> markApproved(submission, name));
+                                .flatMap(name -> markApproved(submission, name, claim.claimId()));
                         })
                         .onErrorResume(error -> {
                             // 回滚只删本次调用新建的 Post/Snapshot，已存在的文章绝不触碰。
@@ -109,7 +114,7 @@ public class SubmissionAcceptService {
                                 rollback = rollback.then(deleteQuietly(Snapshot.class, createdSnapshot));
                             }
                             return rollback
-                                .then(releaseClaim(submissionName))
+                                .then(releaseClaim(submissionName, claim.claimId()))
                                 .then(Mono.error(error instanceof IllegalArgumentException ? error
                                     : new IllegalArgumentException("创建草稿失败，已回滚："
                                         + StringUtils.defaultIfBlank(error.getMessage(), "未知错误"))));
@@ -117,6 +122,9 @@ public class SubmissionAcceptService {
                 }))
             .map(postName -> new AcceptResult(postName, submissionName));
     }
+
+    /** 抢占结果：携带本次版本号，确保旧采纳不能干扰新抢占（HALO-163/229）。 */
+    private record Claim(Submission submission, String claimId, boolean recovered) {}
 
     /**
      * 采纳操作者归一为真实存在的管理员用户名（HALO-102）：邮件快捷审核传入的
@@ -127,16 +135,26 @@ public class SubmissionAcceptService {
         var candidate = StringUtils.trimToNull(operator);
         if (candidate != null && !ReviewTokens.OPERATOR.equals(candidate)) {
             return client.fetch(User.class, candidate)
+                .filter(SubmissionAcceptService::isEnabledUser)
                 .map(user -> candidate)
                 .switchIfEmpty(Mono.defer(this::firstRealUser));
         }
         return client.fetch(User.class, "admin")
+            .filter(SubmissionAcceptService::isEnabledUser)
             .map(user -> "admin")
             .switchIfEmpty(Mono.defer(this::firstRealUser));
     }
 
+    private static boolean isEnabledUser(User user) {
+        return user != null && user.getMetadata() != null
+            && StringUtils.isNotBlank(user.getMetadata().getName())
+            && (user.getSpec() == null || !Boolean.TRUE.equals(user.getSpec().getDisabled()));
+    }
+
+    /** 按用户名排序取第一个启用用户，避免不确定的 user 列表顺序（HALO-102）。 */
     private Mono<String> firstRealUser() {
-        return client.listAll(User.class, new ListOptions(), Sort.unsorted())
+        return client.listAll(User.class, new ListOptions(), Sort.by(Sort.Order.asc("metadata.name")))
+            .filter(SubmissionAcceptService::isEnabledUser)
             .next()
             .map(user -> user.getMetadata().getName())
             .defaultIfEmpty("admin");
@@ -165,8 +183,8 @@ public class SubmissionAcceptService {
         return head + suffix;
     }
 
-    /** 乐观锁抢占：只有 PENDING 能被改成 APPROVING；并发更新失败即视为已被其他操作处理。 */
-    private Mono<Submission> claimApproving(String submissionName) {
+    /** 乐观锁抢占：只有 PENDING（或租约过期的 APPROVING）能被改成 APPROVING，并写入新 claim 版本。 */
+    private Mono<Claim> claimApproving(String submissionName) {
         return client.fetch(Submission.class, submissionName)
             .switchIfEmpty(Mono.error(new IllegalArgumentException("投稿不存在或已被删除")))
             .flatMap(submission -> {
@@ -174,6 +192,7 @@ public class SubmissionAcceptService {
                 if (spec == null || StringUtils.isBlank(spec.getTitle())) {
                     return Mono.error(new IllegalArgumentException("投稿数据异常，无法采纳"));
                 }
+                boolean recovered = false;
                 if (spec.getStatus() != null && "APPROVING".equals(spec.getStatus())) {
                     // 租约恢复（HALO-163）：超过租约仍停在 APPROVING 视为上次采纳崩溃残留，
                     // 允许重新抢占；租约内仍报「正在被处理」。
@@ -181,6 +200,7 @@ public class SubmissionAcceptService {
                         return Mono.error(new IllegalArgumentException(
                             "该投稿正在被其他操作处理，请稍后刷新重试"));
                     }
+                    recovered = true;
                     org.slf4j.LoggerFactory.getLogger(SubmissionAcceptService.class)
                         .warn("检测到过期的 APPROVING 抢占，按租约恢复后重新采纳: submission={}",
                             submissionName);
@@ -188,24 +208,61 @@ public class SubmissionAcceptService {
                     return Mono.error(new IllegalArgumentException(
                         "仅待处理（PENDING）的投稿可以采纳，当前状态：" + statusText(spec.getStatus())));
                 }
+                var claimId = UUID.randomUUID().toString();
                 spec.setStatus("APPROVING");
-                touchApproving(submission);
+                touchApproving(submission, claimId);
                 return client.update(submission)
-                    // 只有乐观锁冲突才是「被其他操作抢先」；DB/系统故障原样抛出，
+                    // 只有乐观锁冲突才是「被其他操作抢先」；DB/系统故障原样抛出并记录日志，
                     // 不能被误报成占用提示（HALO-177）。
                     .onErrorMap(HighlightsEndpoint::isOptimisticLockFailure,
-                        error -> new IllegalArgumentException(
-                            "该投稿正在被其他操作处理，请稍后刷新重试"));
+                        error -> {
+                            org.slf4j.LoggerFactory.getLogger(SubmissionAcceptService.class)
+                                .warn("采纳抢占遇到乐观锁冲突: submission={} claim={}",
+                                    submissionName, claimId);
+                            return new IllegalArgumentException(
+                                "该投稿正在被其他操作处理，请稍后刷新重试");
+                        })
+                    .thenReturn(new Claim(submission, claimId, recovered));
             });
     }
 
-    /** 写入/刷新 APPROVING 租约时间戳注解。 */
-    private static void touchApproving(Submission submission) {
+    /** 写入/刷新 APPROVING 租约时间戳与抢占版本号。 */
+    private static void touchApproving(Submission submission, String claimId) {
         var metadata = submission.getMetadata();
         var annotations = metadata.getAnnotations() == null
             ? new java.util.HashMap<String, String>() : metadata.getAnnotations();
         annotations.put(APPROVING_AT_ANNO, String.valueOf(Instant.now().toEpochMilli()));
+        annotations.put(APPROVING_CLAIM_ANNO, claimId);
         metadata.setAnnotations(annotations);
+    }
+
+    /**
+     * 租约恢复时清理上次崩溃遗留的孤儿草稿：只删明确带 {@code nucma.cn/from-submission}
+     * 指向本投稿、且投稿本身尚未回填 postName 的确定性名文章及其快照，绝不碰别的文章（HALO-094/229）。
+     */
+    private Mono<Void> cleanupOrphansFor(String submissionName) {
+        var baseName = deterministicPostName(submissionName);
+        return Flux.range(1, MAX_NAME_SUFFIX)
+            .concatMap(attempt -> {
+                var candidate = attempt == 1 ? baseName : withSuffix(baseName, attempt);
+                return client.fetch(Post.class, candidate)
+                    .filter(post -> post.getMetadata() != null && post.getMetadata().getAnnotations() != null
+                        && submissionName.equals(post.getMetadata().getAnnotations()
+                            .get(FROM_SUBMISSION_ANNO)))
+                    .flatMap(post -> {
+                        var spec = post.getSpec();
+                        var rollback = Mono.<Void>empty();
+                        if (spec != null && StringUtils.isNotBlank(spec.getHeadSnapshot())) {
+                            rollback = rollback.then(deleteQuietly(Snapshot.class, spec.getHeadSnapshot()));
+                        }
+                        if (spec != null && StringUtils.isNotBlank(spec.getBaseSnapshot())
+                            && !spec.getBaseSnapshot().equals(spec.getHeadSnapshot())) {
+                            rollback = rollback.then(deleteQuietly(Snapshot.class, spec.getBaseSnapshot()));
+                        }
+                        return rollback.then(deleteQuietly(Post.class, candidate));
+                    });
+            })
+            .then();
     }
 
     private static boolean leaseExpired(Submission submission, Instant now) {
@@ -243,17 +300,19 @@ public class SubmissionAcceptService {
             .then();
     }
 
-    /** 抢占失败后回滚：仅当状态仍是 APPROVING 时恢复为 PENDING。 */
-    private Mono<Void> releaseClaim(String submissionName) {
+    /** 抢占失败后回滚：仅当状态仍是 APPROVING 且 claim 版本仍是本次时恢复为 PENDING。 */
+    private Mono<Void> releaseClaim(String submissionName, String claimId) {
         return client.fetch(Submission.class, submissionName)
             .flatMap(submission -> {
                 var spec = submission.getSpec();
-                if (spec == null || !"APPROVING".equals(spec.getStatus())) {
+                if (spec == null || !"APPROVING".equals(spec.getStatus())
+                    || !claimId.equals(claimOf(submission))) {
                     return Mono.empty();
                 }
                 spec.setStatus("PENDING");
                 if (submission.getMetadata().getAnnotations() != null) {
                     submission.getMetadata().getAnnotations().remove(APPROVING_AT_ANNO);
+                    submission.getMetadata().getAnnotations().remove(APPROVING_CLAIM_ANNO);
                 }
                 return client.update(submission).then();
             })
@@ -263,6 +322,12 @@ public class SubmissionAcceptService {
                 return Mono.empty();
             })
             .then();
+    }
+
+    private static String claimOf(Submission submission) {
+        var annotations = submission.getMetadata() == null
+            ? null : submission.getMetadata().getAnnotations();
+        return annotations == null ? null : annotations.get(APPROVING_CLAIM_ANNO);
     }
 
     private Mono<Post> createPost(Submission submission, String operator, String postName) {
@@ -358,13 +423,18 @@ public class SubmissionAcceptService {
         return client.update(post).map(updated -> snapshotName);
     }
 
-    private Mono<String> markApproved(Submission submission, String postName) {
+    private Mono<String> markApproved(Submission submission, String postName, String claimId) {
+        if (!claimId.equals(claimOf(submission))) {
+            return Mono.error(new IllegalArgumentException(
+                "该投稿正在被其他操作处理，请稍后刷新重试"));
+        }
         submission.getSpec().setStatus("APPROVED");
         submission.getSpec().setPostName(postName);
         // 状态变更统一作废邮件快捷审核令牌与抢占租约：已处理投稿的旧链接不得再可用
         ReviewTokens.clear(submission);
         if (submission.getMetadata().getAnnotations() != null) {
             submission.getMetadata().getAnnotations().remove(APPROVING_AT_ANNO);
+            submission.getMetadata().getAnnotations().remove(APPROVING_CLAIM_ANNO);
         }
         return client.update(submission).thenReturn(postName);
     }

@@ -26,6 +26,20 @@ class SubmissionAcceptServiceTest {
     private final ReactiveExtensionClient client = mock(ReactiveExtensionClient.class);
     private final SubmissionAcceptService service = new SubmissionAcceptService(client);
 
+    @org.junit.jupiter.api.BeforeEach
+    void stubFetchDefaults() {
+        when(client.fetch(eq(Submission.class), anyString())).thenReturn(Mono.empty());
+        when(client.fetch(eq(run.halo.app.core.extension.User.class), anyString()))
+            .thenReturn(Mono.empty());
+        when(client.fetch(eq(run.halo.app.core.extension.content.Post.class), anyString()))
+            .thenReturn(Mono.empty());
+        when(client.fetch(eq(run.halo.app.core.extension.content.Snapshot.class), anyString()))
+            .thenReturn(Mono.empty());
+        when(client.update(any(run.halo.app.extension.Extension.class)))
+            .thenAnswer(inv -> Mono.just(inv.getArgument(0)));
+        when(client.delete(any())).thenReturn(Mono.empty());
+    }
+
     private static Submission pendingSubmission() {
         var submission = new Submission();
         var metadata = new Metadata();
@@ -114,5 +128,119 @@ class SubmissionAcceptServiceTest {
 
         verify(client).delete(createdPost);
         assertEquals("PENDING", submission.getSpec().getStatus());
+    }
+
+    @Test
+    @DisplayName("HALO-163/229：旧 claim 版本不得把新 APPROVING 回滚，且租约恢复会换发新 claim")
+    void claimVersionPreventsStaleRelease() throws Exception {
+        stubAdminUser();
+        var submission = pendingSubmission();
+        submission.getSpec().setStatus("APPROVING");
+        submission.getMetadata().setAnnotations(new java.util.HashMap<>(java.util.Map.of(
+            SubmissionAcceptService.APPROVING_AT_ANNO,
+            String.valueOf(java.time.Instant.now().minus(java.time.Duration.ofHours(1)).toEpochMilli()),
+            SubmissionAcceptService.APPROVING_CLAIM_ANNO, "old-claim")));
+        var baseName = SubmissionAcceptService.deterministicPostName("sub-20270101-001");
+
+        when(client.fetch(Submission.class, "sub-20270101-001"))
+            .thenReturn(Mono.just(submission));
+        when(client.update(any(Submission.class))).thenAnswer(inv -> Mono.just(inv.getArgument(0)));
+        when(client.fetch(eq(run.halo.app.core.extension.content.Post.class), anyString()))
+            .thenReturn(Mono.empty());
+        when(client.create(any())).thenAnswer(inv -> Mono.just(inv.getArgument(0)));
+
+        var result = service.accept("sub-20270101-001", "admin").block();
+        assertEquals(baseName, result.postName());
+        org.assertj.core.api.Assertions.assertThat(submission.getMetadata().getAnnotations())
+            .doesNotContainKey(SubmissionAcceptService.APPROVING_CLAIM_ANNO)
+            .doesNotContainKey(SubmissionAcceptService.APPROVING_AT_ANNO);
+        assertEquals("APPROVED", submission.getSpec().getStatus());
+
+        // 旧 claim 的回滚不得干扰新的 APPROVING 抢占
+        var fresh = pendingSubmission();
+        fresh.getSpec().setStatus("APPROVING");
+        fresh.getMetadata().setAnnotations(new java.util.HashMap<>(java.util.Map.of(
+            SubmissionAcceptService.APPROVING_CLAIM_ANNO, "new-claim")));
+        when(client.fetch(Submission.class, "sub-20270101-001")).thenReturn(Mono.just(fresh));
+        var method = SubmissionAcceptService.class.getDeclaredMethod(
+            "releaseClaim", String.class, String.class);
+        method.setAccessible(true);
+        ((Mono<?>) method.invoke(service, "sub-20270101-001", "old-claim")).block();
+        assertEquals("APPROVING", fresh.getSpec().getStatus());
+    }
+
+    @Test
+    @DisplayName("HALO-094/229：租约恢复时清理明确归属本投稿的崩溃孤儿草稿")
+    void leaseRecoveryCleansOrphanDraft() {
+        stubAdminUser();
+        var submission = pendingSubmission();
+        submission.getSpec().setStatus("APPROVING");
+        submission.getMetadata().setAnnotations(new java.util.HashMap<>(java.util.Map.of(
+            SubmissionAcceptService.APPROVING_AT_ANNO,
+            String.valueOf(java.time.Instant.now().minus(java.time.Duration.ofHours(1)).toEpochMilli()))));
+        var baseName = SubmissionAcceptService.deterministicPostName("sub-20270101-001");
+        var orphan = new run.halo.app.core.extension.content.Post();
+        var meta = new Metadata();
+        meta.setName(baseName);
+        meta.setAnnotations(java.util.Map.of(
+            SubmissionAcceptService.FROM_SUBMISSION_ANNO, "sub-20270101-001"));
+        orphan.setMetadata(meta);
+        orphan.setSpec(new run.halo.app.core.extension.content.Post.PostSpec());
+
+        when(client.fetch(Submission.class, "sub-20270101-001"))
+            .thenReturn(Mono.just(submission));
+        when(client.update(any(Submission.class))).thenAnswer(inv -> Mono.just(inv.getArgument(0)));
+        var deleted = new java.util.concurrent.atomic.AtomicBoolean(false);
+        when(client.fetch(eq(run.halo.app.core.extension.content.Post.class), eq(baseName)))
+            .thenAnswer(inv -> deleted.get() ? Mono.empty() : Mono.just(orphan));
+        when(client.create(any())).thenAnswer(inv -> Mono.just(inv.getArgument(0)));
+        when(client.delete(any())).thenAnswer(inv -> {
+            deleted.set(true);
+            return Mono.just(orphan);
+        });
+
+        var result = service.accept("sub-20270101-001", "admin").block();
+        assertEquals(baseName, result.postName());
+        verify(client).delete(orphan);
+    }
+
+    @Test
+    @DisplayName("HALO-102：owner 回退时排除禁用用户并按用户名排序")
+    void ownerSkipsDisabledUsers() {
+        var disabled = new run.halo.app.core.extension.User();
+        var disabledMeta = new Metadata();
+        disabledMeta.setName("aaa-disabled");
+        disabled.setMetadata(disabledMeta);
+        var disabledSpec = new run.halo.app.core.extension.User.UserSpec();
+        disabledSpec.setDisabled(true);
+        disabled.setSpec(disabledSpec);
+
+        var enabled = new run.halo.app.core.extension.User();
+        var enabledMeta = new Metadata();
+        enabledMeta.setName("zzz-editor");
+        enabled.setMetadata(enabledMeta);
+        enabled.setSpec(new run.halo.app.core.extension.User.UserSpec());
+
+        when(client.fetch(eq(run.halo.app.core.extension.User.class), anyString()))
+            .thenReturn(Mono.empty());
+        when(client.listAll(eq(run.halo.app.core.extension.User.class), any(), any()))
+            .thenReturn(reactor.core.publisher.Flux.just(disabled, enabled));
+        var submission = pendingSubmission();
+        var baseName = SubmissionAcceptService.deterministicPostName("sub-20270101-001");
+        when(client.fetch(Submission.class, "sub-20270101-001"))
+            .thenReturn(Mono.just(submission));
+        when(client.update(any(Submission.class))).thenAnswer(inv -> Mono.just(inv.getArgument(0)));
+        when(client.fetch(eq(run.halo.app.core.extension.content.Post.class), anyString()))
+            .thenReturn(Mono.empty());
+        var created = new java.util.concurrent.atomic.AtomicReference<run.halo.app.core.extension.content.Post>();
+        when(client.create(any())).thenAnswer(inv -> {
+            if (inv.getArgument(0) instanceof run.halo.app.core.extension.content.Post post) {
+                created.set(post);
+            }
+            return Mono.just(inv.getArgument(0));
+        });
+
+        service.accept("sub-20270101-001", ReviewTokens.OPERATOR).block();
+        assertEquals("zzz-editor", created.get().getSpec().getOwner());
     }
 }
