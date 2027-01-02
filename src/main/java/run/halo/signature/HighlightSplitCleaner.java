@@ -73,8 +73,13 @@ public class HighlightSplitCleaner {
     /** 插件 start 时复位 stopped 并换新代次，使同 bean 停启后清理能再跑一轮（HALO-099/270/313）。 */
     public void start() {
         stopped.set(false);
-        rerunRequested.set(false);
         generation.incrementAndGet();
+        // 上一轮若仍在执行，保留/登记补跑请求，由旧任务 doFinally 转交新代次（HALO-345）
+        if (running.get()) {
+            rerunRequested.set(true);
+        } else {
+            rerunRequested.set(false);
+        }
     }
 
     /** 插件停用/卸载时调用，立即阻止后续批次的删改派发。 */
@@ -123,14 +128,27 @@ public class HighlightSplitCleaner {
             .doOnError(error -> log.warn("划线去重任务失败（不影响插件运行）", error))
             .doFinally(signal -> {
                 running.set(false);
-                if (rerunRequested.compareAndSet(true, false) && active(gen)) {
-                    var task = reactor.core.publisher.Mono.defer(() -> runOnce())
-                        .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
-                        .subscribe(result -> log.info("划线去重补跑完成：{}", result),
-                            error -> log.warn("划线去重补跑失败", error));
-                    rerunTask = task;
+                if (rerunRequested.compareAndSet(true, false)) {
+                    long currentGen = generation.get();
+                    if (active(currentGen)) {
+                        scheduleRerun();
+                    } else if (!stopped.get()) {
+                        // 代次已变（stop→start 且旧任务当时仍在跑）：把补跑转交新代次，
+                        // 绝不在 doFinally 里吞掉 rerunRequested（HALO-345/270）
+                        rerunRequested.set(true);
+                        scheduleRerun();
+                    }
                 }
             });
+    }
+
+    private void scheduleRerun() {
+        var task = reactor.core.publisher.Mono.defer(() -> runOnce())
+            .delaySubscription(java.time.Duration.ofMillis(20))
+            .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
+            .subscribe(result -> log.info("划线去重补跑完成：{}", result),
+                error -> log.warn("划线去重补跑失败", error));
+        rerunTask = task;
     }
 
     /** 以 metadata.name 为游标逐页分页扫描：删除不会让游标左移漏项，也不是全量 listAll（HALO-099）。 */
@@ -281,7 +299,8 @@ public class HighlightSplitCleaner {
             .filter(name -> !canonicalName.equals(name))
             .concatMap(name -> absorbAndDelete(canonicalName, name, ABSORB_MAX_ATTEMPTS, gen))
             .reduce(0, Integer::sum)
-            .map(deleted -> new CleanupResult(1, 0, deleted));
+            // 按真实删除数计组数与删除数，避免冗余已消失时高报 groups（HALO-318）
+            .map(deleted -> new CleanupResult(deleted > 0 ? 1 : 0, 0, deleted));
     }
 
     /**

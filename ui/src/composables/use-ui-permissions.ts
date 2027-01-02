@@ -14,19 +14,17 @@ let cached: Promise<Set<string> | null> | null = null;
 const sharedPermissions = ref<Set<string> | null>(null);
 const sharedError = ref(false);
 
-function loadPermissions(): Promise<Set<string> | null> {
-  if (!cached) {
+function loadPermissions(force = false): Promise<Set<string> | null> {
+  // reload() 强制清空缓存，使会话内角色变更即时生效（HALO-231）
+  if (!cached || force) {
     cached = axiosInstance
       .get<CurrentUserResponse>("/apis/api.console.halo.run/v1alpha1/users/-")
       .then(({ data }) => {
         const roles = data?.roles;
-        // roles 缺失或返回空数组都视为未就绪，不缓存空集，保证重试能重新拉取（HALO-231）
-        if (!roles || roles.length === 0) {
-          cached = null;
-          return null;
-        }
+        // 接口成功但无角色 = 真无角色，返回空集不报错；
+        // 只有请求失败才返回 null 触发错误横幅与重试入口（HALO-231）
         const granted = new Set<string>();
-        for (const role of roles) {
+        for (const role of roles || []) {
           const raw = role.metadata?.annotations?.[UI_PERMISSIONS_ANNOTATION];
           if (!raw) {
             continue;
@@ -61,9 +59,9 @@ export function useUiPermissions(): {
   can: (permission: string) => boolean;
   reload: () => void;
 } {
-  function load() {
+  function load(force = false) {
     sharedError.value = false;
-    loadPermissions().then((granted) => {
+    loadPermissions(force).then((granted) => {
       if (granted === null) {
         sharedError.value = true;
       }
@@ -71,7 +69,7 @@ export function useUiPermissions(): {
     });
   }
 
-  onMounted(load);
+  onMounted(() => load(false));
 
   function can(permission: string) {
     if (!sharedPermissions.value) {
@@ -80,5 +78,5 @@ export function useUiPermissions(): {
     return sharedPermissions.value.has("*") || sharedPermissions.value.has(permission);
   }
 
-  return { permissions: sharedPermissions, error: sharedError, can, reload: load };
+  return { permissions: sharedPermissions, error: sharedError, can, reload: () => load(true) };
 }

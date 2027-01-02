@@ -53,7 +53,9 @@ metadata:
   name: role-template-signature-submission-view
   labels:
     halo.run/role-template: "true"
-    # 聚合进内置 admin 角色；super-role 由 RoleService.contains 直接放行（HALO-091/255/265/306）
+    # 按 Halo 官方 RBAC 语义聚合进内置 admin 角色：持有 admin 的用户自动获得本模板权限，
+    # 即 admin 可查看完整联系方式并进入投稿管理（明示扩权口径，HALO-343）；
+    # 超级管理员 super-role 由 RoleService.contains 直接放行（HALO-091/255/265/306）
     rbac.authorization.halo.run/aggregate-to-admin: "true"
   annotations:
     rbac.authorization.halo.run/module: "文章署名"
@@ -79,7 +81,9 @@ metadata:
   name: role-template-signature-submission-manage
   labels:
     halo.run/role-template: "true"
-    # 聚合进内置 admin 角色；super-role 由 RoleService.contains 直接放行（HALO-091/255/265/306）
+    # 按 Halo 官方 RBAC 语义聚合进内置 admin 角色：持有 admin 的用户自动获得本模板权限，
+    # 即 admin 可查看完整联系方式并进入投稿管理（明示扩权口径，HALO-343）；
+    # 超级管理员 super-role 由 RoleService.contains 直接放行（HALO-091/255/265/306）
     rbac.authorization.halo.run/aggregate-to-admin: "true"
   annotations:
     rbac.authorization.halo.run/module: "文章署名"

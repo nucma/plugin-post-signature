@@ -45,11 +45,10 @@ import run.halo.mcpserver.api.McpToolResult;
  */
 public class SubmissionMcpToolProvider implements McpToolProvider {
 
-    static final String VIEW_ROLE = "role-template-signature-submission-view";
-    static final String MANAGE_ROLE = "role-template-signature-submission-manage";
-    /** Halo 2.27 超级管理员角色名；与 SubmissionViewEndpoint 同口径（HALO-259/306）。 */
-    static final String SUPER_ROLE = "super-role";
-    static final String ADMIN_ROLE = "admin";
+    static final String VIEW_ROLE = SubmissionRoles.VIEW_ROLE;
+    static final String MANAGE_ROLE = SubmissionRoles.MANAGE_ROLE;
+    static final String SUPER_ROLE = SubmissionRoles.SUPER_ROLE;
+    static final String ADMIN_ROLE = SubmissionRoles.ADMIN_ROLE;
 
     static final List<String> STATUSES = List.of("PENDING", "APPROVED", "REJECTED", "DONE");
 
@@ -77,20 +76,19 @@ public class SubmissionMcpToolProvider implements McpToolProvider {
     // ---------- 权限 ----------
 
     Mono<Boolean> canView() {
-        return hasAnyRole(VIEW_ROLE, MANAGE_ROLE, SUPER_ROLE, ADMIN_ROLE);
+        return hasAnyRole(SubmissionRoles.VIEW_ACCESS_ROLES);
     }
 
     Mono<Boolean> canManage() {
-        return hasAnyRole(MANAGE_ROLE, SUPER_ROLE, ADMIN_ROLE);
+        return hasAnyRole(SubmissionRoles.MANAGE_ACCESS_ROLES);
     }
 
     Mono<Boolean> hasRole(String role) {
-        return hasAnyRole(role);
+        return hasAnyRole(java.util.Set.of(role));
     }
 
     /** 角色查询异常一律按拒绝处理，并返回结构化 FORBIDDEN（HALO-259/306）。 */
-    private Mono<Boolean> hasAnyRole(String... roles) {
-        var required = java.util.Set.of(roles);
+    private Mono<Boolean> hasAnyRole(java.util.Set<String> required) {
         return currentUsername()
             .flatMap(username -> roleService.getRolesByUsername(username)
                 .collect(Collectors.toSet()))
@@ -99,6 +97,7 @@ public class SubmissionMcpToolProvider implements McpToolProvider {
             .onErrorReturn(false);
     }
 
+    /** 与 SubmissionViewEndpoint 匿名过滤口径完全一致（HALO-255）：只挡匿名令牌与 anonymousUser。 */
     Mono<String> currentUsername() {
         return ReactiveSecurityContextHolder.getContext()
             .map(SecurityContext::getAuthentication)
@@ -279,19 +278,24 @@ public class SubmissionMcpToolProvider implements McpToolProvider {
     }
 
     private static String summaryOf(run.halo.app.extension.ListResult<Submission> result) {
+        var items = result == null ? null : result.getItems();
         return "%d of %d submissions on page %d".formatted(
-            result.getItems().size(), result.getTotal(), result.getPage());
+            items == null ? 0 : items.size(),
+            result == null ? 0 : result.getTotal(),
+            result == null ? 1 : result.getPage());
     }
 
     private static Map<String, Object> pageContent(
         run.halo.app.extension.ListResult<Submission> result, boolean fullContact) {
-        var items = result.getItems().stream()
+        var source = result == null || result.getItems() == null
+            ? List.<Submission>of() : result.getItems();
+        var items = source.stream()
             .map(submission -> summary(submission, fullContact))
             .toList();
         Map<String, Object> content = new LinkedHashMap<>();
-        content.put("page", result.getPage());
-        content.put("size", result.getSize());
-        content.put("total", result.getTotal());
+        content.put("page", result == null ? 1 : result.getPage());
+        content.put("size", result == null ? 0 : result.getSize());
+        content.put("total", result == null ? 0 : result.getTotal());
         content.put("items", items);
         return content;
     }

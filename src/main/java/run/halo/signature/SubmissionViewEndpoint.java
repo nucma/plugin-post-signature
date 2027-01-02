@@ -48,13 +48,11 @@ import run.halo.app.plugin.ApiVersion;
 @ApiVersion("api.plugin.halo.run/v1alpha1")
 public class SubmissionViewEndpoint implements CustomEndpoint {
 
-    /** 与 roleTemplate.yaml、SubmissionMcpToolProvider 保持一致的权限角色名。 */
-    static final String VIEW_ROLE = "role-template-signature-submission-view";
-    static final String MANAGE_ROLE = "role-template-signature-submission-manage";
-    /** Halo 2.27 超级管理员角色名（AuthorityUtils.SUPER_ROLE_NAME），显式列出防锁出（HALO-091/255/265/306）。 */
-    static final String SUPER_ROLE = "super-role";
-    /** Halo 内置 admin 角色名，配合 roleTemplate 的 aggregate-to-admin 标签。 */
-    static final String ADMIN_ROLE = "admin";
+    /** 与 roleTemplate.yaml、SubmissionMcpToolProvider、SubmissionAcceptService 共用统一角色口径（HALO-091/306/342）。 */
+    static final String VIEW_ROLE = SubmissionRoles.VIEW_ROLE;
+    static final String MANAGE_ROLE = SubmissionRoles.MANAGE_ROLE;
+    static final String SUPER_ROLE = SubmissionRoles.SUPER_ROLE;
+    static final String ADMIN_ROLE = SubmissionRoles.ADMIN_ROLE;
 
     private final ReactiveExtensionClient client;
     private final SubmissionMailNotifier mailNotifier;
@@ -88,8 +86,7 @@ public class SubmissionViewEndpoint implements CustomEndpoint {
         // DefaultRoleService.contains 会对 super-role 直接返回 true，并展开角色依赖与
         // aggregateToRoles 聚合；这里仍显式列出 super-role/admin，避免不同版本口径漂移（HALO-306）。
         return currentRoles()
-            .flatMap(roles -> roleService.contains(roles,
-                Set.of(VIEW_ROLE, MANAGE_ROLE, SUPER_ROLE, ADMIN_ROLE)))
+            .flatMap(roles -> roleService.contains(roles, SubmissionRoles.VIEW_ACCESS_ROLES))
             .defaultIfEmpty(false)
             .onErrorReturn(false);
     }
@@ -97,8 +94,7 @@ public class SubmissionViewEndpoint implements CustomEndpoint {
     /** 投稿管理角色可看完整联系方式（HALO-265）；查看角色只能看打码视图。 */
     private Mono<Boolean> canManage() {
         return currentRoles()
-            .flatMap(roles -> roleService.contains(roles,
-                Set.of(MANAGE_ROLE, SUPER_ROLE, ADMIN_ROLE)))
+            .flatMap(roles -> roleService.contains(roles, SubmissionRoles.MANAGE_ACCESS_ROLES))
             .defaultIfEmpty(false)
             .onErrorReturn(false);
     }
@@ -107,13 +103,13 @@ public class SubmissionViewEndpoint implements CustomEndpoint {
         return ReactiveSecurityContextHolder.getContext()
             .map(SecurityContext::getAuthentication)
             .filter(Authentication::isAuthenticated)
-            // Spring Security 匿名令牌的 isAuthenticated() 为 true，必须单独挡掉（HALO-255）
+            // Spring Security 匿名令牌的 isAuthenticated() 为 true，必须单独挡掉（HALO-255）；
+            // 只挡匿名令牌与 anonymousUser，真实用户名为 anonymous 的账号不被误挡（HALO-255 验收）。
             .filter(auth -> !(auth instanceof org.springframework.security.authentication
                 .AnonymousAuthenticationToken))
             .map(Authentication::getName)
             .filter(StringUtils::isNotBlank)
-            .filter(name -> !"anonymousUser".equalsIgnoreCase(name)
-                && !"anonymous".equalsIgnoreCase(name))
+            .filter(name -> !"anonymousUser".equalsIgnoreCase(name))
             .flatMap(username -> roleService.getRolesByUsername(username)
                 .collect(Collectors.toSet()));
     }

@@ -90,9 +90,10 @@ public class HighlightsEndpoint implements CustomEndpoint {
     /** 旧数组形状 GET 的硬上限：最多 2 页 × 500 = 1000 条，杜绝匿名一次拉 25000 条（HALO-098/315）。 */
     private static final int LEGACY_MAX_PAGES = 2;
     private static final int LEGACY_PAGE_SIZE = 500;
-    /** 公开 GET 读限流：IP 60/分钟、全局 300/分钟，旧形状查询也受限（HALO-098/315）。 */
+    /** 公开 GET 读限流：IP 60/分钟；全局只对「旧形状全量拉取」计数且阈值按站点量级放宽，
+     *  避免主题每篇文章页拉划线时正常流量打满全站 429（HALO-098/315/346）。 */
     static final int READ_LIMIT_PER_MINUTE = 60;
-    static final int READ_GLOBAL_LIMIT_PER_MINUTE = 300;
+    static final int READ_GLOBAL_LIMIT_PER_MINUTE = 3000;
     private static final String GLOBAL_READ_LIMITER_NAME = "highlight-read-global";
     private static final RateLimiterConfig READ_IP_LIMITER_CONFIG = RateLimiterConfig.custom()
         .limitForPeriod(READ_LIMIT_PER_MINUTE)
@@ -198,8 +199,9 @@ public class HighlightsEndpoint implements CustomEndpoint {
                     .contentType(MediaType.APPLICATION_JSON)
                     .bodyValue(Map.of("title", "服务暂不可用", "detail", "查询划线失败，请稍后再试"));
             })
-            .transformDeferred(RateLimiterOperator.of(globalReadLimiter()))
-            .transformDeferred(RateLimiterOperator.of(readLimiterFor(request)))
+            .transformDeferred(paged ? java.util.function.UnaryOperator.identity()
+                : RateLimiterOperator.of(globalReadLimiter()))
+            .transformDeferred(RateLimiterOperator.of(readLimiterFor(request, postName)))
             .onErrorResume(RequestNotPermitted.class, e -> tooManyRequests(
                 "查询划线过于频繁，请稍后再试"));
     }
@@ -209,12 +211,31 @@ public class HighlightsEndpoint implements CustomEndpoint {
         return rateLimiterRegistry.rateLimiter(GLOBAL_READ_LIMITER_NAME, READ_GLOBAL_LIMITER_CONFIG);
     }
 
-    private RateLimiter readLimiterFor(ServerRequest request) {
-        var name = "highlight-read-ip-" + clientIp(request);
+    private RateLimiter readLimiterFor(ServerRequest request, String postName) {
+        var ip = clientIp(request);
+        String bucket = ip;
+        if ("unknown".equalsIgnoreCase(ip)) {
+            // 解析不出 IP 时按请求特征分桶，避免反代配置异常导致全员共用一个 unknown 桶（HALO-346）
+            var ua = request.headers() == null ? null : request.headers().firstHeader("User-Agent");
+            var seed = String.valueOf(postName) + "|" + String.valueOf(ua);
+            bucket = "unknown-" + (Math.floorMod(seed.hashCode(), 16) + 1);
+            warnUnknownIpThrottled();
+        }
+        var name = "highlight-read-ip-" + bucket;
         limiterNames.add(name);
         limiterLastUsed.put(name, System.currentTimeMillis());
         pruneLimitersIfNeeded();
         return rateLimiterRegistry.rateLimiter(name, READ_IP_LIMITER_CONFIG);
+    }
+
+    private volatile long lastUnknownIpWarnAt = 0;
+
+    private void warnUnknownIpThrottled() {
+        long now = System.currentTimeMillis();
+        if (now - lastUnknownIpWarnAt > Duration.ofMinutes(5).toMillis()) {
+            lastUnknownIpWarnAt = now;
+            log.warn("划线读取无法解析客户端 IP，已按特征分桶并放宽共桶影响，请检查反代转发头配置");
+        }
     }
 
     /**
@@ -229,8 +250,10 @@ public class HighlightsEndpoint implements CustomEndpoint {
                 ? Mono.<ServerResponse>empty()
                 : badRequest("文章不存在"))
             .onErrorResume(error -> {
-                log.warn("查询文章发布状态失败，按不存在处理 postName={}", postName, error);
-                return badRequest("文章不存在");
+                log.warn("查询文章发布状态失败，按服务暂不可用处理 postName={}", postName, error);
+                return ServerResponse.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(Map.of("title", "服务暂不可用", "detail", "查询文章状态失败，请稍后再试"));
             });
     }
 
@@ -331,12 +354,14 @@ public class HighlightsEndpoint implements CustomEndpoint {
                         .flatMap(updated -> {
                             var signers = updated.getSpec().getSigners();
                             if (signers != null && !signers.isEmpty()) {
-                                return Mono.just(Map.of("removed", false));
+                                // 携带本次真正移除的 sign，供主题按 removedSign 精确停试（HALO-276）
+                                return Mono.just(Map.<String, Object>of(
+                                    "removed", false, "removedSign", req.sign));
                             }
-                            return deleteIfStillEmpty(updated);
+                            return deleteIfStillEmpty(updated, req.sign);
                         });
                 })
-                .defaultIfEmpty(Map.of("removed", true)))
+                .defaultIfEmpty(Map.<String, Object>of("removed", true)))
             .flatMap(body -> ServerResponse.ok()
                 .contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(body))
@@ -430,11 +455,21 @@ public class HighlightsEndpoint implements CustomEndpoint {
                     }
                     return req;
                 }))
+            .onErrorMap(error -> error instanceof IllegalArgumentException
+                || error instanceof SnapshotUnavailableException ? error
+                : new SnapshotUnavailableException(error))
             .thenReturn(req);
     }
 
-    /** 拒绝低熵模式：至少 12 种字符、任一字符占比 ≤ 25%、无 4 连重复（HALO-111）。 */
+    /**
+     * 拒绝低熵模式：顺序串/键盘序/子串重复/高重复字符（HALO-111）。
+     * 主题侧 sign 是 's' + 32 位随机十六进制（128-bit），对 hex 型放宽连重复与字符种类阈值，
+     * 避免真随机 sign 被小概率误杀；确定性低熵模式仍然一律拒绝。
+     */
     static boolean hasSufficientSignEntropy(String sign) {
+        if (sign == null || sign.length() < MIN_SIGN_LENGTH) {
+            return false;
+        }
         var counts = new java.util.HashMap<Character, Integer>();
         int maxRun = 1;
         int run = 1;
@@ -448,10 +483,47 @@ public class HighlightsEndpoint implements CustomEndpoint {
                 run = 1;
             }
         }
-        if (counts.size() < 12 || maxRun >= 4) {
+        var lower = sign.toLowerCase(java.util.Locale.ROOT);
+        boolean hexLike = lower.matches("s?[0-9a-f]+");
+        int minDistinct = hexLike ? 8 : 12;
+        int maxAllowedRun = hexLike ? 8 : 4;
+        int maxShareDivisor = hexLike ? 3 : 4;
+        if (counts.size() < minDistinct || maxRun >= maxAllowedRun
+            || counts.values().stream().anyMatch(count -> count * maxShareDivisor > sign.length())) {
             return false;
         }
-        return counts.values().stream().noneMatch(count -> count * 4 > sign.length());
+        return !hasSequentialPattern(lower) && !hasRepeatedSubstring(lower);
+    }
+
+    /** 顺序串（ascii 升序/降序）与键盘序（qwerty / asdfgh / zxcvbn 正反向）检测。 */
+    private static boolean hasSequentialPattern(String lower) {
+        String[] keyboards = {"qwertyuiop", "asdfghjkl", "zxcvbnm", "0123456789abcdef",
+            "abcdefghijklmnopqrstuvwxyz"};
+        for (var row : keyboards) {
+            for (int i = 0; i + 6 <= row.length(); i++) {
+                var seq = row.substring(i, i + 6);
+                if (lower.contains(seq) || lower.contains(new StringBuilder(seq).reverse().toString())) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** 长度 ≥4 的子串重复出现 ≥3 次说明是确定性拼接而非随机（HALO-111）。 */
+    private static boolean hasRepeatedSubstring(String lower) {
+        int len = lower.length();
+        for (int unit = 4; unit <= Math.min(8, len / 3); unit++) {
+            for (int start = 0; start + unit <= len; start++) {
+                var token = lower.substring(start, start + unit);
+                int first = lower.indexOf(token);
+                int second = lower.indexOf(token, first + unit);
+                if (second >= 0 && lower.indexOf(token, second + unit) >= 0) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static boolean isPublicPublishedPost(run.halo.app.core.extension.content.Post post) {
@@ -475,29 +547,80 @@ public class HighlightsEndpoint implements CustomEndpoint {
         var spec = post.getSpec();
         var snapshotName = spec == null ? null : spec.getReleaseSnapshot();
         if (StringUtils.isBlank(snapshotName)) {
-            return Mono.error(new IllegalArgumentException("文章不存在"));
+            // 快照缺失属服务端数据/读取异常，与「文章不存在」400 明确区分→503（HALO-269/098）
+            return Mono.error(new SnapshotUnavailableException(
+                new IllegalStateException("release snapshot missing")));
         }
         return client.fetch(run.halo.app.core.extension.content.Snapshot.class, snapshotName)
             .flatMap(snapshot -> {
                 var snapSpec = snapshot.getSpec();
                 var patch = snapSpec == null ? null : snapSpec.getRawPatch();
-                if (patch == null) {
-                    return Mono.error(new IllegalArgumentException("文章不存在"));
+                if (patch == null
+                    || (snapSpec.getSubjectRef() != null && post.getMetadata() != null
+                        && post.getMetadata().getName() != null
+                        && !post.getMetadata().getName()
+                            .equals(snapSpec.getSubjectRef().getName()))) {
+                    // 快照缺失/为空或 subjectRef 归属不符一律 503（HALO-269）
+                    return Mono.error(new SnapshotUnavailableException(
+                        new IllegalStateException("release snapshot missing or mismatched")));
                 }
                 return Mono.just(Math.min(MAX_OFFSET, renderedTextLength(patch)));
             })
-            .switchIfEmpty(Mono.error(new IllegalArgumentException("文章不存在")))
-            .onErrorMap(error -> error instanceof IllegalArgumentException ? error
+            .switchIfEmpty(Mono.error(new SnapshotUnavailableException(
+                new IllegalStateException("release snapshot not found"))))
+            .onErrorMap(error -> error instanceof SnapshotUnavailableException ? error
                 : new SnapshotUnavailableException(error));
     }
 
-    /** rawPatch 是 HTML，偏移上界必须按渲染后可见文本长度算，不能按含标签源码长度（HALO-269/098）。 */
+    /**
+     * 主题 highlight.js 用 Range.toString()/content.textContent 计算偏移：
+     * 包含 <style>/<script> 文本节点、不额外插入块级空白，但会解码 HTML 实体。
+     * 这里按同样口径真解析标签（跳过注释、正确处理引号内 '>'），再用 Spring HtmlUtils
+     * 解全部命名/数字实体，避免正则剥标签在属性值含 '>' 或实体时算错（HALO-269/348/098）。
+     */
     static int renderedTextLength(String htmlPatch) {
-        var withoutTags = htmlPatch.replaceAll("<[^>]*>", "");
-        var decoded = withoutTags
-            .replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">")
-            .replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&");
-        return decoded.length();
+        if (htmlPatch == null || htmlPatch.isEmpty()) {
+            return 0;
+        }
+        var text = new StringBuilder();
+        int i = 0;
+        int n = htmlPatch.length();
+        while (i < n) {
+            char c = htmlPatch.charAt(i);
+            if (c != '<') {
+                text.append(c);
+                i++;
+                continue;
+            }
+            if (htmlPatch.startsWith("<!--", i)) {
+                int end = htmlPatch.indexOf("-->", i + 4);
+                i = end < 0 ? n : end + 3;
+                continue;
+            }
+            if (htmlPatch.startsWith("<![", i)) {
+                int end = htmlPatch.indexOf('>', i + 3);
+                i = end < 0 ? n : end + 1;
+                continue;
+            }
+            // 扫描完整标签，引号内的 '>' 不作为标签结束（HALO-348）
+            char quote = 0;
+            int j = i + 1;
+            while (j < n) {
+                char ch = htmlPatch.charAt(j);
+                if (quote != 0) {
+                    if (ch == quote) {
+                        quote = 0;
+                    }
+                } else if (ch == '"' || ch == '\'') {
+                    quote = ch;
+                } else if (ch == '>') {
+                    break;
+                }
+                j++;
+            }
+            i = Math.min(j + 1, n);
+        }
+        return org.springframework.web.util.HtmlUtils.htmlUnescape(text.toString()).length();
     }
 
     private static int parsePositiveInt(String raw, int fallback) {
@@ -703,15 +826,16 @@ public class HighlightsEndpoint implements CustomEndpoint {
      * 直接拿更新后的快照删，会覆盖并发 {@code submit} 刚重新写入的签名。
      * 记录已被并发请求删掉时视为已移除；乐观锁冲突重取重试。
      */
-    private Mono<Map<String, Boolean>> deleteIfStillEmpty(Highlight updated) {
+    private Mono<Map<String, Object>> deleteIfStillEmpty(Highlight updated, String sign) {
         return Mono.defer(() -> client.fetch(Highlight.class, updated.getMetadata().getName())
                 .flatMap(latest -> {
                     var signers = latest.getSpec() == null ? null : latest.getSpec().getSigners();
                     if (signers != null && !signers.isEmpty()) {
-                        return Mono.just(Map.of("removed", false));
+                        return Mono.<Map<String, Object>>just(Map.of("removed", false));
                     }
                     return client.delete(latest)
-                        .thenReturn(Map.of("removed", true));
+                        .thenReturn(Map.<String, Object>of(
+                            "removed", true, "removedSign", sign));
                 })
                 .defaultIfEmpty(Map.of("removed", true)))
             .retryWhen(Retry.backoff(2, Duration.ofMillis(100))

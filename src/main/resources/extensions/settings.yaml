@@ -35,7 +35,7 @@ spec:
           name: submitByWeb
           key: submitByWeb
           label: 网站投稿（在线表单）
-          help: "关闭后在投稿页隐藏在线表单，并拒绝接口提交；只留邮件投稿时用。在线投稿验证码每邮箱 60 秒冷却：冷却期内若已有有效验证码则静默不重发并同样返回已发送（避免因响应差异泄露该邮箱近期是否请求过），若无有效码则仍会真实发出新码（HALO-165/171）"
+          help: "关闭后在投稿页隐藏在线表单，并拒绝接口提交；只留邮件投稿时用。在线投稿验证码每邮箱 60 秒冷却：冷却期内若已有有效验证码则静默不重发并同样返回已发送（避免因响应差异泄露该邮箱近期是否请求过）；若连续 5 次猜错导致验证码作废，则作废后 60 秒冷却内拒绝重发，无法靠「错猜+重发」绕过冷却（HALO-165/171/309）"
           value: true
         - $formkit: checkbox
           name: mailQuickReview
@@ -58,4 +58,7 @@ spec:
 # 且开关切一次仍会复现。默认值由上面的 Setting formSchema.value + 代码兜底提供：
 # 未保存过设置时 ConfigMap 里没有 submission 分组，fetch 返回空；
 # 公开接口与邮件通知按 fail-closed 处理（关闭在线投稿/邮件投稿/通知），
-# 存量 ConfigMap 里历史遗留的 support@nucma.cn / admin@nucma.cn 读取时会被忽略。
+# 存量 ConfigMap 里历史遗留的 support@nucma.cn / admin@nucma.cn 读取时会被忽略；
+# 注：代码 defaults() 在未保存过设置时默认开启在线/邮件投稿与投稿人通知，
+# 仅在「设置读取异常」时才走全关的 failClosed()，未配置≠读取失败（HALO-271）。
+# 历史默认邮箱迁移标记、审核开关纪元号持久化在 ConfigMap，多实例与停启口径一致（HALO-092/095/308）。

@@ -356,7 +356,8 @@ class HighlightsEndpointTest {
             serverRequestOf(req, HighlightsEndpoint.SubmitRequest.class)).block();
 
         assertThat(response).isNotNull();
-        assertThat(response.statusCode().value()).isEqualTo(400);
+        // HALO-269：快照缺失属服务端故障，统一 503 而非伪装 400
+        assertThat(response.statusCode().value()).isEqualTo(503);
         verify(client, never()).create(any(Highlight.class));
     }
 
@@ -434,7 +435,8 @@ class HighlightsEndpointTest {
         var response = endpoint.submitHighlight(
             serverRequestOf(req, HighlightsEndpoint.SubmitRequest.class)).block();
         assertThat(response).isNotNull();
-        assertThat(response.statusCode().value()).isEqualTo(400);
+        // HALO-269：release 快照缺失统一 503 而非伪装 400
+        assertThat(response.statusCode().value()).isEqualTo(503);
         verify(client, never()).create(any(Highlight.class));
     }
 
@@ -494,8 +496,9 @@ class HighlightsEndpointTest {
     /* ---------- 测试夹具 ---------- */
 
     private static String signOf(String sign) {
+        // 用非顺序、非重复的伪随机填充模拟主题侧 128-bit sign（HALO-111）
         return sign.length() >= 22 ? sign
-            : sign + "0123456789abcdef0123456789abcdef";
+            : sign + "9f3c7a2e5b8d1046c9f3a7e2b5d8c104";
     }
 
     private static ServerRequest submitRequest(String postName, String text, String sign) {

@@ -72,9 +72,11 @@ public class PostSignaturePlugin extends BasePlugin {
             indexSpecs.add(IndexSpecs.<Submission, String>single("spec.source", String.class)
                 .indexFunc(submission -> submission.getSpec() == null
                     ? null : trimToNull(submission.getSpec().getSource())));
+            // 索引侧统一 trim+小写：即使后续 CRUD/MCP 写入大写或带空格的联系方式，
+            // 查重侧按小写精确查询的索引也能命中，不必等重启归一化（HALO-112/351）
             indexSpecs.add(IndexSpecs.<Submission, String>single("spec.contact", String.class)
                 .indexFunc(submission -> submission.getSpec() == null
-                    ? null : trimToNull(submission.getSpec().getContact())));
+                    ? null : trimLowerToNull(submission.getSpec().getContact())));
         });
         // 复位 stopped 并换新代次，使同 bean 停启后划线清理与启动维护均能再跑一轮（HALO-099/270/271/313）
         highlightSplitCleaner.start();
@@ -103,6 +105,11 @@ public class PostSignaturePlugin extends BasePlugin {
         }
         var trimmed = value.trim();
         return trimmed.isEmpty() ? null : trimmed;
+    }
+
+    private static String trimLowerToNull(String value) {
+        var trimmed = trimToNull(value);
+        return trimmed == null ? null : trimmed.toLowerCase(java.util.Locale.ROOT);
     }
 
     @Override
