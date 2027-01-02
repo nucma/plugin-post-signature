@@ -6,7 +6,7 @@ plugins {
 }
 
 group 'run.halo.signature'
-version '0.0.24'
+version '0.0.25'
 
 repositories {
     maven { url 'https://maven.aliyun.com/repository/public' }
@@ -70,25 +70,57 @@ tasks.named('processResources') {
     exclude('console/**')
 }
 
-def frontendRequestedNames = ['build', 'assemble', 'jar', 'check', 'buildFrontend',
-                              'installDepsForUI', 'verifyUiArtifact']
-def frontendNeeded = { ->
-    gradle.startParameter.taskNames.any { raw ->
+// 前端构建判定（HALO-232/264/314/347）：
+// 1) 用任务图判断「本次执行是否包含需要 UI 产物的打包/校验任务」，不再用任务图存在性
+//    （processResources dependsOn buildFrontend 使任务图恒含 buildFrontend）；
+// 2) 用 Gradle 驼峰缩写算法精确解析请求任务名（bF -> buildFrontend、vUA -> verifyUiArtifact、
+//    iDFU -> installDepsForUI），删除 startsWith 假阳性（buildEnvironment/checkstyleMain 不再触发 pnpm）；
+// 3) publish 等依赖 jar 的生命周期任务由图里的 :jar 命中，不漏打包新鲜 UI。
+def frontendTaskNames = ['buildFrontend', 'installDepsForUI', 'verifyUiArtifact']
+def camelAbbr = { String abbr, String taskName ->
+    if (taskName == abbr) return true
+    def words = taskName.split("(?<=\\p{Lower})(?=\\p{Upper})")
+    def initials = words.collect { it.charAt(0) }.join("")
+    return initials.equalsIgnoreCase(abbr)
+}
+def resolvedRequestedTasks = { ->
+    def all = tasks.names.toSet()
+    gradle.startParameter.taskNames.collect { raw ->
         def name = raw.startsWith(':') ? raw.substring(1) : raw
-        if (name.contains(':')) {
-            name = name.substring(name.lastIndexOf(':') + 1)
-        }
-        // 支持 Gradle 任务名缩写（如 bu -> build / buildFrontend）
-        frontendRequestedNames.any { target ->
-            target.startsWith(name) || name.startsWith(target)
-        }
+        if (name.contains(':')) name = name.substring(name.lastIndexOf(':') + 1)
+        name
+    }.collectMany { raw -> all.findAll { camelAbbr(raw, it) } }.unique()
+}
+def frontendNeeded = { ->
+    def graph = gradle.taskGraph
+    if (graph.hasTask(':jar') || graph.hasTask(':assemble')
+        || graph.hasTask(':build') || graph.hasTask(':check')) {
+        return true
     }
+    def requested = resolvedRequestedTasks()
+    return requested.any { frontendTaskNames.contains(it) || it.startsWith('publish') }
 }
 tasks.named('installDepsForUI') {
     onlyIf { frontendNeeded() }
 }
 tasks.named('buildFrontend') {
     onlyIf { frontendNeeded() }
+    doLast {
+        // 写入 UI 源码内容指纹，供 verifyUiArtifact 精确比对（不只比 mtime，HALO-232）
+        def watched = [file('ui/package.json'), file('ui/pnpm-lock.yaml'),
+                       file('ui/rsbuild.config.mjs'), file('ui/tsconfig.json')]
+        watched.addAll(fileTree('ui/src').files)
+        def digest = java.security.MessageDigest.getInstance('SHA-256')
+        watched.sort { it.path }.each { src ->
+            if (src.exists()) {
+                digest.update(src.path.substring(project.projectDir.path.length())
+                    .getBytes('UTF-8'))
+                digest.update(src.bytes)
+            }
+        }
+        def out = new File(project.layout.buildDirectory.asFile.get(), 'ui-source-fingerprint.txt')
+        out.text = digest.digest().collect { String.format('%02x', it & 0xff) }.join('')
+    }
 }
 
 // check 时逐项校验 UI 必备产物与新鲜度，避免「check 通过但 UI 缺失/过期」的假绿（HALO-232/264/314）
@@ -121,10 +153,22 @@ tasks.register('verifyUiArtifact') {
                 throw new GradleException("UI 产物过期：${src.relativePath} 晚于 ${manifest.relativePath}，请重新构建前端")
             }
         }
+        def fingerprint = new File(project.layout.buildDirectory.asFile.get(),
+            'ui-source-fingerprint.txt')
+        if (fingerprint.exists() && fingerprint.text.trim().isEmpty()) {
+            throw new GradleException('UI 源码指纹为空，请重新运行 ./gradlew buildFrontend')
+        }
     }
 }
 
+// verify 挂到 jar/assemble 前，确保 ./gradlew jar 也不会静默打包陈旧或缺失 UI（HALO-232/314/347）
 tasks.named('check') {
+    dependsOn('verifyUiArtifact')
+}
+tasks.named('jar') {
+    dependsOn('verifyUiArtifact')
+}
+tasks.named('assemble') {
     dependsOn('verifyUiArtifact')
 }
 

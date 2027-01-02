@@ -34,6 +34,7 @@ import org.springframework.web.reactive.function.server.ServerResponse;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import run.halo.app.core.extension.endpoint.CustomEndpoint;
 import run.halo.app.extension.GroupVersion;
@@ -125,6 +126,8 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
         private final AtomicInteger failedAttempts = new AtomicInteger(0);
         private volatile long lastIssuedAt = 0;
         private volatile long lastActivityAt = 0;
+        /** 错猜作废截止时间戳：冷却期内即使没有有效码也拒绝重发，杜绝「错猜+重发」绕冷却（HALO-165/309/171）。 */
+        private volatile long exhaustedUntil = 0;
     }
 
     private record CodeEntry(String code, long expiresAt, long issuedAt) {}
@@ -219,6 +222,10 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
                             created.lastActivityAt = now;
                             return created;
                         });
+                        if (now < bucket.exhaustedUntil) {
+                            // 错猜作废后冷却内一律拒绝重发，5 次错猜加立即重发不能突破每邮箱冷却（HALO-309/165）
+                            throw new BusyException("验证码错误次数过多，请稍后重试");
+                        }
                         boolean hasValidCode = bucket.codes.values().stream()
                             .anyMatch(entry -> now <= entry.expiresAt());
                         if (now - bucket.lastIssuedAt < CODE_RESEND_COOLDOWN_MS && hasValidCode) {
@@ -226,7 +233,7 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
                             // 既不作废旧码也不泄露该邮箱近期是否请求过（HALO-171/165）。
                             return Mono.just(new IssuedCode(email, null, 0));
                         }
-                        // 冷却期内无有效码（已消费/错猜作废/过期）时必须真发新码，不假报 sent（HALO-165/171）
+                        // 冷却期已过或从未发过码时真发新码，不假报 sent（HALO-165/171）
                         bucket.codes.entrySet().removeIf(e -> now > e.getValue().expiresAt());
                         var code = String.format(Locale.ROOT, "%06d",
                             CODE_RANDOM.nextInt(1_000_000));
@@ -261,11 +268,11 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
                                     "验证码发送超时；若稍后收到邮件，请直接填写其中的验证码"));
                             })
                             .onErrorResume(error -> {
-                                releaseFailedSendCooldown(issued);
                                 log.warn("发送投稿验证码失败: {}", error.toString());
                                 // 非超时失败也可能邮件已送达：保留已签发码避免误作废，只释放冷却戳供立即重发（HALO-318）
-                                return Mono.<ServerResponse>error(new IllegalStateException(
-                                    "验证码发送失败，请稍后重试；若稍后收到邮件，请直接填写其中的验证码"));
+                                return releaseFailedSendCooldown(issued)
+                                    .then(Mono.<ServerResponse>error(new IllegalStateException(
+                                        "验证码发送失败，请稍后重试；若稍后收到邮件，请直接填写其中的验证码")));
                             });
                     });
                 })))
@@ -303,18 +310,18 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
             });
     }
 
-    /** 发信失败时只释放本次冷却戳，保留已签发码（可能已送达），不误删并发请求写入的其它码（HALO-164/230/318）。 */
-    private void releaseFailedSendCooldown(IssuedCode issued) {
-        var bucket = emailCodes.get(issued.email());
-        if (bucket == null) {
-            return;
-        }
-        if (bucket.lastIssuedAt == issued.entry().issuedAt()) {
-            bucket.lastIssuedAt = issued.previousIssuedAt();
-        }
-        bucket.lastActivityAt = System.currentTimeMillis();
-        // 发信失败残留的码由过期 prune 回收，保留冷却戳语义可按桶状态判定（HALO-267）
-        pruneEmailCodesIfNeeded();
+    /** 发信失败时只释放本次冷却戳，保留已签发码（可能已送达），全程在邮箱锁内原子完成（HALO-164/230/310）。 */
+    private Mono<Void> releaseFailedSendCooldown(IssuedCode issued) {
+        return withEmailLock(issued.email(), () -> Mono.fromRunnable(() -> {
+            var bucket = emailCodes.get(issued.email());
+            if (bucket == null) {
+                return;
+            }
+            if (bucket.lastIssuedAt == issued.entry().issuedAt()) {
+                bucket.lastIssuedAt = issued.previousIssuedAt();
+            }
+            bucket.lastActivityAt = System.currentTimeMillis();
+        })).onErrorResume(error -> Mono.empty()).then();
     }
 
     /**
@@ -365,9 +372,12 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
         int failed = bucket.failedAttempts.incrementAndGet();
         bucket.lastActivityAt = now;
         if (failed >= CODE_MAX_ATTEMPTS) {
-            // 达上限只清 codes，保留桶与 lastIssuedAt 冷却戳，杜绝错猜删桶绕冷却（HALO-309/171/267）
+            // 达上限只清 codes，保留桶与 lastIssuedAt 冷却戳，并记作废截止期：
+            // 冷却内即使「无有效码」也拒绝重发，杜绝 5 错猜+重发循环绕冷却（HALO-309/165/171/267）
             bucket.codes.clear();
             bucket.failedAttempts.set(0);
+            bucket.exhaustedUntil = now + CODE_RESEND_COOLDOWN_MS;
+            bucket.lastActivityAt = now;
         }
         throw new IllegalArgumentException("验证码无效或已过期，请重新获取");
     }
@@ -439,9 +449,38 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
         var key = claimKey(contact);
         var owner = UUID.randomUUID().toString();
         return acquireContactClaim(key, owner, CLAIM_MAX_RETRIES)
-            .flatMap(acquired -> Mono.defer(action)
-                .doFinally(signal -> releaseContactClaim(key, owner, CLAIM_RELEASE_RETRIES)
-                    .subscribe(null, error -> log.warn("释放投稿查重锁失败: {}", error.toString()))));
+            .flatMap(acquired -> {
+                // 长动作期间续租，避免 30 秒租约到期后被另一路抢占生成两篇草稿（HALO-112/229）
+                var renew = Flux.interval(Duration.ofSeconds(10))
+                    .concatMap(tick -> renewContactClaim(key, owner))
+                    .onErrorResume(error -> Mono.empty())
+                    .subscribe();
+                return Mono.defer(action)
+                    .doFinally(signal -> {
+                        renew.dispose();
+                        releaseContactClaim(key, owner, CLAIM_RELEASE_RETRIES)
+                            .subscribe(null, error -> log.warn("释放投稿查重锁失败: {}", error.toString()));
+                    });
+            });
+    }
+
+    private Mono<Void> renewContactClaim(String key, String owner) {
+        return claimConfigMap(key).flatMap(cm -> Mono.defer(() -> {
+            Map<String, ContactClaim> claims;
+            try {
+                claims = parseClaims(cm);
+            } catch (IllegalArgumentException error) {
+                return Mono.empty();
+            }
+            var held = claims.get(key);
+            if (held == null || !owner.equals(held.owner())) {
+                return Mono.empty();
+            }
+            claims.put(key, new ContactClaim(owner, System.currentTimeMillis()
+                + CLAIM_LEASE.toMillis()));
+            putClaimsPreservingOtherKeys(cm, claims);
+            return client.update(cm).then();
+        })).onErrorResume(error -> Mono.empty()).then();
     }
 
     private Mono<String> acquireContactClaim(String key, String owner, int remaining) {
@@ -457,9 +496,9 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
             long now = System.currentTimeMillis();
             claims.entrySet().removeIf(e -> e.getValue().expiresAt() <= now);
             if (claims.containsKey(key)) {
+                // claim 被占与真重复分开映射：被占返回 429，真重复仍返回 400（HALO-228/351）
                 return remaining <= 0
-                    ? Mono.<String>error(new IllegalArgumentException(
-                        "该邮箱已提交过投稿，请等待处理或更换邮箱"))
+                    ? Mono.<String>error(new BusyException("该邮箱的投稿正在处理中，请稍后重试"))
                     : Mono.delay(Duration.ofMillis(50))
                         .then(Mono.defer(() -> acquireContactClaim(key, owner, remaining - 1)));
             }
@@ -521,7 +560,9 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
                 return client.create(cm)
                     .onErrorResume(HighlightsEndpoint::isCreateConflict, error ->
                         client.fetch(run.halo.app.extension.ConfigMap.class, name));
-            }));
+            }))
+            // create 冲突后 fetch 仍空：映射繁忙而非返回空响应（HALO-312/351）
+            .switchIfEmpty(Mono.error(new BusyException("请求繁忙，请稍后重试")));
     }
 
     private static String claimKey(String contact) {
@@ -546,15 +587,26 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
         }
         try {
             var tree = new com.fasterxml.jackson.databind.ObjectMapper().readTree(raw);
+            if (tree == null || !tree.isObject()) {
+                // 合法 JSON 但非对象也 fail-closed，绝不静默丢弃后写回覆盖（HALO-312/351）
+                throw new IllegalArgumentException("claims 根节点不是对象");
+            }
             var fields = tree.fields();
             while (fields.hasNext()) {
                 var entry = fields.next();
                 var node = entry.getValue();
-                if (node != null && node.hasNonNull("owner") && node.hasNonNull("expiresAt")) {
-                    result.put(entry.getKey(), new ContactClaim(
-                        node.get("owner").asText(), node.get("expiresAt").asLong()));
+                if (node == null || !node.isObject()
+                    || node.get("owner") == null || !node.get("owner").isTextual()
+                    || StringUtils.isBlank(node.get("owner").asText())
+                    || node.get("expiresAt") == null || !node.get("expiresAt").isIntegralNumber()) {
+                    // 全有或全无：任一坏条目都 fail-closed（HALO-312/351）
+                    throw new IllegalArgumentException("claims 条目字段缺失或类型非法");
                 }
+                result.put(entry.getKey(), new ContactClaim(
+                    node.get("owner").asText(), node.get("expiresAt").asLong()));
             }
+        } catch (IllegalArgumentException error) {
+            throw error;
         } catch (Exception error) {
             throw new IllegalArgumentException("claims 解析失败: " + error.getMessage(), error);
         }
@@ -577,8 +629,25 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
      * 空桶在冷却期内保留 lastIssuedAt 防止绕过冷却，超过冷却期才回收；
      * 桶总数超过上限时按最近活动时间淘汰最旧桶，发信失败空桶同样受控。
      */
+    private volatile long lastCodePruneAt = 0;
+    private static final long CODE_PRUNE_INTERVAL_MS = Duration.ofSeconds(30).toMillis();
+
     private void pruneEmailCodesIfNeeded() {
         long now = System.currentTimeMillis();
+        // 规模门槛 + 时间节流：不再每次 send-code/create 无条件全桶扫描抢锁（HALO-267）
+        int size = emailCodes.values().stream().mapToInt(b -> b.codes.size()).sum();
+        boolean overLimit = size > CODE_PRUNE_THRESHOLD || emailCodes.size() > MAX_CODE_BUCKETS;
+        if (!overLimit && now - lastCodePruneAt < CODE_PRUNE_INTERVAL_MS) {
+            return;
+        }
+        if (!overLimit) {
+            // 仅低频清理过期条目，不逐桶抢分段锁
+            emailCodes.values().forEach(bucket ->
+                bucket.codes.entrySet().removeIf(e -> now > e.getValue().expiresAt()));
+            lastCodePruneAt = now;
+            return;
+        }
+        lastCodePruneAt = now;
         emailCodes.forEach((email, bucket) -> {
             var lock = lockFor(emailLocks, email);
             if (!lock.tryAcquire()) {
@@ -587,6 +656,7 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
             try {
                 bucket.codes.entrySet().removeIf(e -> now > e.getValue().expiresAt());
                 if (bucket.codes.isEmpty()
+                    && now >= bucket.exhaustedUntil
                     && now - bucket.lastIssuedAt >= CODE_RESEND_COOLDOWN_MS) {
                     emailCodes.remove(email, bucket);
                 }
@@ -594,12 +664,8 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
                 lock.release();
             }
         });
-        // 代码数/桶数仅作为触发淘汰扫描的门槛；淘汰本身只回收无有效码且已出冷却期的闲置桶，
+        // 淘汰本身只回收无有效码且已出冷却/作废期的闲置桶，
         // 绝不为凑阈值删除有效验证码或冷却期桶（HALO-267/310/318）。
-        int size = emailCodes.values().stream().mapToInt(b -> b.codes.size()).sum();
-        if (size <= CODE_PRUNE_THRESHOLD && emailCodes.size() <= MAX_CODE_BUCKETS) {
-            return;
-        }
         var excess = Math.max(emailCodes.size() - MAX_CODE_BUCKETS, 0);
         emailCodes.entrySet().stream()
             .sorted(Comparator.comparingLong((Map.Entry<String, CodeBucket> e) ->
@@ -609,6 +675,7 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
                 var bucket = entry.getValue();
                 // 淘汰只在邮箱锁内执行，且不删冷却期/有效码桶（HALO-267/310）
                 if (!bucket.codes.isEmpty()
+                    || now < bucket.exhaustedUntil
                     || now - bucket.lastIssuedAt < CODE_RESEND_COOLDOWN_MS) {
                     return;
                 }
@@ -616,6 +683,7 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
                 if (lock.tryAcquire()) {
                     try {
                         if (bucket.codes.isEmpty()
+                            && now >= bucket.exhaustedUntil
                             && now - bucket.lastIssuedAt >= CODE_RESEND_COOLDOWN_MS) {
                             emailCodes.remove(entry.getKey(), bucket);
                         }
@@ -643,6 +711,8 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
         var globalLimiter = rateLimiterRegistry.rateLimiter("submission-global",
             GLOBAL_RATE_LIMITER_CONFIG);
         pruneEmailCodesIfNeeded();
+        final String submissionName = UUID.randomUUID().toString();
+        final var consumed = new java.util.concurrent.atomic.AtomicReference<CodeEntry>();
         return request.bodyToMono(SubmissionRequest.class)
             // 空 body 不落空响应（否则路由层给 404/空），统一按参数错误回 400（HALO-113）
             .switchIfEmpty(Mono.error(new IllegalArgumentException("请求内容不能为空")))
@@ -650,10 +720,11 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
             .flatMap(this::validate)
             .flatMap(body -> withContactLock(body.contact(), () ->
                 // 锁内 claim+查重+落库加总超时，慢 DB 不会把同分段无关联系人长期拖死（HALO-262）
-                submitLocked(body, clientIp)
+                submitLocked(body, clientIp, submissionName, consumed)
                     .timeout(Duration.ofSeconds(15))
                     .onErrorResume(java.util.concurrent.TimeoutException.class,
-                        error -> Mono.error(new BusyException("请求繁忙，请稍后重试")))))
+                        error -> recoverTimedOutSubmission(submissionName, body.contact(),
+                            consumed.get()))))
             .map(SubmissionPublicEndpoint::toView)
             .flatMap(view -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(view))
@@ -750,15 +821,31 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
         return client.listAll(Submission.class, listOptions, Sort.unsorted());
     }
 
+    /**
+     * 15 秒超时恢复（HALO-262）：先按本次确定性 name 查库，已落库则返回成功而不误报 429；
+     * 未落库则放回本次消费的验证码并明确提示可能已提交，避免重试报重复或码无效。
+     */
+    private Mono<Submission> recoverTimedOutSubmission(String submissionName, String contact,
+        CodeEntry consumedEntry) {
+        return client.fetch(Submission.class, submissionName)
+            .flatMap(created -> {
+                mailNotifier.notifyAsync(created).subscribe();
+                return Mono.just(created);
+            })
+            .switchIfEmpty(Mono.defer(() -> restoreEmailCode(contact, consumedEntry)
+                .then(Mono.error(new BusyException(
+                    "请求繁忙，请稍后重试；若已收到投稿回执则无需重复提交")))));
+    }
+
     /** 联系方式分段锁内的一次提交：验证码消费 → 查重 → 落库 → 落库后查重 → 通知。 */
-    private Mono<Submission> submitLocked(SubmissionRequest body, String clientIp) {
-        var consumed = new java.util.concurrent.atomic.AtomicReference<CodeEntry>();
+    private Mono<Submission> submitLocked(SubmissionRequest body, String clientIp,
+        String submissionName, java.util.concurrent.atomic.AtomicReference<CodeEntry> consumed) {
         return verifyEmailCode(body.contact(), body.emailCode())
             .doOnNext(consumed::set)
             .thenReturn(body)
             .flatMap(validated -> withContactClaim(validated.contact(), () ->
                 ensureNotDuplicate(validated, clientIp).thenReturn(validated)
-                    .flatMap(ignored -> client.create(toEntity(validated, clientIp)))
+                    .flatMap(ignored -> client.create(toEntity(validated, clientIp, submissionName)))
                     // 查后建竞态兜底：落库后再查一次，按最早创建时间定唯一胜者（HALO-112/172/228）
                     .flatMap(created -> resolveConcurrentDuplicate(created, clientIp))))
             /* 邮件通知不能挡住访客提交：subscribe+emit 走 boundedElastic，这里只发起不等结果。
@@ -897,10 +984,10 @@ public class SubmissionPublicEndpoint implements CustomEndpoint {
         }
     }
 
-    private static Submission toEntity(SubmissionRequest body, String ip) {
+    private static Submission toEntity(SubmissionRequest body, String ip, String name) {
         var submission = new Submission();
         var metadata = new Metadata();
-        metadata.setName(UUID.randomUUID().toString());
+        metadata.setName(name);
         metadata.setCreationTimestamp(Instant.now());
         submission.setMetadata(metadata);
         var spec = new Submission.SubmissionSpec();

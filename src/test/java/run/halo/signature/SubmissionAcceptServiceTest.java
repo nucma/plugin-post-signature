@@ -124,6 +124,8 @@ class SubmissionAcceptServiceTest {
                 return Mono.error(new IllegalStateException("snapshot create failed"));
             }
             if (arg instanceof run.halo.app.core.extension.content.Post post) {
+                // Halo 真实 create 会为实体写入 version=1；补上以匹配条件删除的版本守卫（HALO-258）
+                post.getMetadata().setVersion(1L);
                 createdPost.set(post);
             }
             return Mono.just(arg);

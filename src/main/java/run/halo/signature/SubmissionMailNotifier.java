@@ -12,6 +12,9 @@ import java.util.stream.Stream;
 
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.data.domain.Sort;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.ReactiveSecurityContextHolder;
+import org.springframework.security.core.context.SecurityContext;
 import org.springframework.stereotype.Component;
 
 import lombok.RequiredArgsConstructor;
@@ -133,42 +136,71 @@ public class SubmissionMailNotifier {
     private volatile boolean legacyMailMigrated = false;
     /** 插件 stop 后置位：维护任务不再派发任何写操作（HALO-271）。 */
     private volatile boolean stopped = false;
+    /** 代次号：stop/start 各自递增，旧代次已派发的写操作不会在新周期执行（HALO-313）。 */
+    private final java.util.concurrent.atomic.AtomicLong generation =
+        new java.util.concurrent.atomic.AtomicLong(0);
     /** 快捷审核配置纪元：持久化在 ConfigMap，开关切换原子递增，跨重启/跨实例一致（HALO-095/308）。 */
     private volatile int quickReviewEpoch = 1;
-    private volatile Boolean lastQuickReviewEnabled = null;
     /** 设置读取失败时置位：所有旧令牌一律作废，不让读失败路径绕过纪元校验（HALO-095/308）。 */
     private volatile boolean quickReviewInvalidated = false;
+    /** 串行化纪元同步，避免并发 sync 中先失败者覆盖后成功者（HALO-349）。 */
+    private final java.util.concurrent.Semaphore reviewStateLock =
+        new java.util.concurrent.Semaphore(1);
     /** 持久化纪元与上次开关状态的 ConfigMap（HALO-308）。 */
     static final String REVIEW_STATE_CONFIG_MAP = "plugin-post-signature-review-state";
     static final String REVIEW_STATE_EPOCH_KEY = "epoch";
     static final String REVIEW_STATE_ENABLED_KEY = "enabled";
 
-    /** 插件 start 时复位 stopped，使同 bean 停启后维护任务仍能再跑一轮（HALO-099/270/271/313）。 */
+    /** 插件 start 时复位 stopped 并换新代次，使同 bean 停启后维护任务仍能再跑一轮（HALO-099/270/271/313）。 */
     public void start() {
         stopped = false;
+        legacyMailMigrated = false;
+        quickReviewInvalidated = false;
+        generation.incrementAndGet();
     }
 
     public void stop() {
         stopped = true;
+        legacyMailMigrated = false;
+        generation.incrementAndGet();
+    }
+
+    private boolean active(long gen) {
+        return !stopped && generation.get() == gen;
     }
 
     int quickReviewEpoch() {
         return quickReviewInvalidated ? -1 : quickReviewEpoch;
     }
 
-    /** 审核端点按持久化纪元校验令牌；读取失败一律返回 -1 作废旧令牌（HALO-308）。 */
+    /**
+     * 审核端点/签发路径只读持久化纪元：读取失败、纪元损坏、或持久化开关状态与当前设置不一致时
+     * 一律返回 -1 作废旧令牌，且匿名请求路径绝不写 ConfigMap（HALO-095/308/349）。
+     */
     Mono<Integer> currentQuickReviewEpoch() {
         if (quickReviewInvalidated) {
             return Mono.just(-1);
         }
         var fetch = client.fetch(run.halo.app.extension.ConfigMap.class, REVIEW_STATE_CONFIG_MAP);
         if (fetch == null) {
+            // 单测 mock 未提供 ConfigMap 存储时保持内存口径
             return Mono.just(quickReviewEpoch);
         }
-        return fetch.map(cm -> parseEpoch(cm.getData() == null
-                ? null : cm.getData().get(REVIEW_STATE_EPOCH_KEY), quickReviewEpoch))
-            .defaultIfEmpty(1)
+        return fetch.flatMap(cm -> submissionConfig()
+            .map(cfg -> effectiveEpochOf(cm, cfg.isMailQuickReview())))
+            .defaultIfEmpty(-1)
             .onErrorReturn(-1);
+    }
+
+    private int effectiveEpochOf(run.halo.app.extension.ConfigMap cm, boolean enabled) {
+        var data = cm.getData();
+        var rawEnabled = data == null ? null : data.get(REVIEW_STATE_ENABLED_KEY);
+        // 持久化开关与当前设置不一致（关→开期间无 config 读取）时立即作废旧令牌
+        if (rawEnabled == null || !rawEnabled.equals(String.valueOf(enabled))) {
+            return -1;
+        }
+        var epoch = parseEpoch(data.get(REVIEW_STATE_EPOCH_KEY), -1);
+        return epoch > 0 ? epoch : -1;
     }
 
     private static int parseEpoch(String raw, int fallback) {
@@ -182,8 +214,19 @@ public class SubmissionMailNotifier {
         }
     }
 
-    private record ReviewState(int epoch, boolean enabled,
-        run.halo.app.extension.ConfigMap configMap) {}
+    /** 仅后台（已登录）读取设置时同步纪元，匿名请求绝不触发 ConfigMap 写（HALO-349）。 */
+    private Mono<Boolean> syncReviewStateIfStaff(boolean enabled) {
+        return ReactiveSecurityContextHolder.getContext()
+            .map(SecurityContext::getAuthentication)
+            .filter(Authentication::isAuthenticated)
+            .filter(auth -> !(auth instanceof org.springframework.security.authentication
+                .AnonymousAuthenticationToken))
+            .map(Authentication::getName)
+            .filter(name -> !"anonymousUser".equalsIgnoreCase(name))
+            .hasElement()
+            .flatMap(staff -> Boolean.TRUE.equals(staff)
+                ? syncReviewState(enabled) : Mono.just(enabled));
+    }
 
     /** 开关变更时原子递增持久化纪元：重启、关→开无配置读取、多实例均使旧令牌失效（HALO-095/308）。 */
     private Mono<Boolean> syncReviewState(boolean enabled) {
@@ -192,42 +235,56 @@ public class SubmissionMailNotifier {
             // 单测 mock 未提供 ConfigMap 存储时保持内存口径，不打断原有业务链
             return Mono.just(enabled);
         }
-        return syncReviewStateOnce(enabled, fetch, 3)
+        return withReviewStateLock(() -> syncReviewStateOnce(enabled, fetch, 3))
             .onErrorResume(error -> {
                 log.warn("同步邮件快捷审核纪元失败，按关闭处理并作废旧令牌: {}", error.toString());
                 quickReviewInvalidated = true;
                 quickReviewEpoch = -1;
-                lastQuickReviewEnabled = false;
                 return Mono.just(false);
             });
     }
 
+    private <T> Mono<T> withReviewStateLock(java.util.function.Supplier<Mono<T>> action) {
+        // 有界非阻塞等待，避免并发 sync 交错导致先失败者覆盖后成功者（HALO-349）
+        return Mono.defer(() -> {
+            if (reviewStateLock.tryAcquire()) {
+                return Mono.defer(action)
+                    .doFinally(signal -> reviewStateLock.release());
+            }
+            return Mono.just(false)
+                .delayElement(Duration.ofMillis(20))
+                .repeat(20)
+                .then(Mono.defer(() -> reviewStateLock.tryAcquire()
+                    ? Mono.defer(action).doFinally(signal -> reviewStateLock.release())
+                    : Mono.error(new IllegalStateException("审核纪元同步繁忙"))));
+        });
+    }
+
     private Mono<Boolean> syncReviewStateOnce(boolean enabled,
         Mono<run.halo.app.extension.ConfigMap> fetch, int retries) {
+        final long gen = generation.get();
         return fetch.flatMap(cm -> {
                 var data = cm.getData() == null
                     ? new java.util.HashMap<String, String>() : new java.util.HashMap<>(cm.getData());
-                var storedEpoch = parseEpoch(data.get(REVIEW_STATE_EPOCH_KEY), 1);
+                var storedEpoch = parseEpoch(data.get(REVIEW_STATE_EPOCH_KEY), -1);
                 var rawEnabled = data.get(REVIEW_STATE_ENABLED_KEY);
                 Boolean storedEnabled = rawEnabled == null ? null : Boolean.valueOf(rawEnabled);
-                if (storedEnabled != null && storedEnabled == enabled) {
+                if (storedEnabled != null && storedEnabled == enabled && storedEpoch > 0) {
                     quickReviewEpoch = storedEpoch;
-                    lastQuickReviewEnabled = enabled;
                     quickReviewInvalidated = false;
                     return Mono.just(enabled);
                 }
-                var nextEpoch = storedEpoch + 1;
+                var nextEpoch = Math.max(storedEpoch, 0) + 1;
                 data.put(REVIEW_STATE_EPOCH_KEY, String.valueOf(nextEpoch));
                 data.put(REVIEW_STATE_ENABLED_KEY, String.valueOf(enabled));
                 cm.setData(data);
-                if (stopped) {
+                if (!active(gen)) {
                     quickReviewEpoch = -1;
                     return Mono.just(false);
                 }
                 return client.update(cm)
                     .map(ignored -> {
                         quickReviewEpoch = nextEpoch;
-                        lastQuickReviewEnabled = enabled;
                         quickReviewInvalidated = false;
                         log.info("邮件快捷审核开关变更，旧审核令牌全部作废: enabled={} epoch={}",
                             enabled, nextEpoch);
@@ -235,7 +292,7 @@ public class SubmissionMailNotifier {
                     });
             })
             .switchIfEmpty(Mono.defer(() -> {
-                if (stopped) {
+                if (!active(gen)) {
                     quickReviewEpoch = -1;
                     return Mono.just(false);
                 }
@@ -251,13 +308,12 @@ public class SubmissionMailNotifier {
                             : syncReviewStateOnce(enabled, fetch, retries - 1).thenReturn(cm))
                     .map(ignored -> {
                         quickReviewEpoch = 1;
-                        lastQuickReviewEnabled = enabled;
                         quickReviewInvalidated = false;
                         return enabled;
                     });
             }))
             .onErrorResume(HighlightsEndpoint::isOptimisticLockFailure, error -> {
-                if (retries <= 0 || stopped) {
+                if (retries <= 0 || !active(gen)) {
                     quickReviewInvalidated = true;
                     quickReviewEpoch = -1;
                     return Mono.just(false);
@@ -266,6 +322,7 @@ public class SubmissionMailNotifier {
             });
     }
 
+    /** 纯配置读取：不触发任何 ConfigMap 写，也不在匿名请求路径上修改内存纪元（HALO-349）。 */
     private Mono<SubmissionConfig> config() {
         return settingFetcher.fetch("submission", SubmissionConfig.class)
             // 区分「未配置（全新安装，走设置默认）」与「读取失败（fail-closed + 告警）」（HALO-096）
@@ -276,12 +333,6 @@ public class SubmissionMailNotifier {
                 return effective;
             })
             .defaultIfEmpty(defaults())
-            .flatMap(effective -> syncReviewState(effective.isMailQuickReview())
-                // 纪元同步失败时 fail-closed：关闭快捷审核，不放行旧链接
-                .map(enabled -> {
-                    effective.setMailQuickReview(enabled);
-                    return effective;
-                }))
             .onErrorResume(error -> {
                 log.warn("读取投稿设置失败，按 fail-closed（关闭公开投稿）处理: {}", error.toString());
                 quickReviewInvalidated = true;
@@ -355,6 +406,7 @@ public class SubmissionMailNotifier {
     }
 
     private Mono<Void> migrateLegacyDefaultEmailsOnce(int retries) {
+        final long gen = generation.get();
         var fetch = client.fetch(run.halo.app.extension.ConfigMap.class, CONFIG_MAP_NAME);
         if (fetch == null) {
             // mock 无存储时保持内存侧剔除口径
@@ -363,12 +415,13 @@ public class SubmissionMailNotifier {
         return fetch.map(java.util.Optional::of)
             .defaultIfEmpty(java.util.Optional.empty())
             .flatMap(present -> {
-                if (present.isEmpty()) {
-                    // ConfigMap 不存在：置内存标记，避免显式保存同名邮箱在重启前被误剔（HALO-092/175）
-                    if (!stopped) {
-                        legacyMailMigrated = true;
-                    }
+                if (!active(gen)) {
                     return Mono.<Void>empty();
+                }
+                if (present.isEmpty()) {
+                    // ConfigMap 不存在：创建带迁移标记的同一 ConfigMap（不写 submission 分组），
+                    // 让标记持久化、多实例一致，恢复旧配置也不放行旧邮箱（HALO-092/175/317）
+                    return createLegacyMigrationMarker(gen);
                 }
                 var cm = present.get();
                 var annotations = cm.getMetadata() == null
@@ -380,9 +433,8 @@ public class SubmissionMailNotifier {
                 var data = cm.getData();
                 var raw = data == null ? null : data.get("submission");
                 if (StringUtils.isBlank(raw)) {
-                    // ConfigMap 缺失/无设置分组：不存在需迁移的历史邮箱，显式保存同名邮箱不再被误剔（HALO-092/175）
-                    legacyMailMigrated = true;
-                    return Mono.empty();
+                    // ConfigMap 缺失/无设置分组：持久化迁移标记，避免此后恢复旧配置窗口（HALO-092/175）
+                    return markLegacyMailMigrated(cm, gen);
                 }
                 String migrated;
                 try {
@@ -408,21 +460,21 @@ public class SubmissionMailNotifier {
                     log.warn("解析存量投稿设置失败，不落迁移标记且下轮重试: {}", error.toString());
                     return Mono.empty();
                 }
-                if (stopped) {
+                if (!active(gen)) {
                     return Mono.empty();
                 }
                 if (migrated.equals(raw)) {
                     // 无历史默认邮箱可清：同样落标记以放行管理员显式保存同名邮箱
-                    return markLegacyMailMigrated(cm);
+                    return markLegacyMailMigrated(cm, gen);
                 }
                 var mutable = new java.util.LinkedHashMap<>(data);
                 mutable.put("submission", migrated);
                 cm.setData(mutable);
                 log.info("已迁移清理存量 ConfigMap 里的历史默认收稿邮箱: {}", CONFIG_MAP_NAME);
-                return markLegacyMailMigrated(cm);
+                return markLegacyMailMigrated(cm, gen);
             })
             .onErrorResume(HighlightsEndpoint::isOptimisticLockFailure, error -> {
-                if (retries <= 0 || stopped) {
+                if (retries <= 0 || !active(gen)) {
                     log.warn("迁移历史默认邮箱撞乐观锁且重试耗尽，下轮启动重试: {}", error.toString());
                     return Mono.empty();
                 }
@@ -435,8 +487,29 @@ public class SubmissionMailNotifier {
             .then();
     }
 
-    private Mono<Void> markLegacyMailMigrated(run.halo.app.extension.ConfigMap cm) {
-        if (stopped) {
+    /** ConfigMap 不存在时创建带迁移标记的 ConfigMap；撞创建冲突则重取并落标记。 */
+    private Mono<Void> createLegacyMigrationMarker(long gen) {
+        var cm = new run.halo.app.extension.ConfigMap();
+        var metadata = new Metadata();
+        metadata.setName(CONFIG_MAP_NAME);
+        metadata.setAnnotations(java.util.Map.of(LEGACY_MAIL_MIGRATED_ANNO, "true"));
+        cm.setMetadata(metadata);
+        return client.create(cm)
+            .onErrorResume(HighlightsEndpoint::isCreateConflict, error ->
+                client.fetch(run.halo.app.extension.ConfigMap.class, CONFIG_MAP_NAME)
+                    .flatMap(existing -> markLegacyMailMigrated(existing, gen)
+                        .thenReturn(existing)))
+            .doOnSuccess(ignored -> {
+                if (active(gen)) {
+                    legacyMailMigrated = true;
+                }
+            })
+            .then();
+    }
+
+    /** 落迁移标记：写失败向上抛，让外层乐观锁重试触发；成功才置内存标记（HALO-092/317）。 */
+    private Mono<Void> markLegacyMailMigrated(run.halo.app.extension.ConfigMap cm, long gen) {
+        if (!active(gen)) {
             return Mono.empty();
         }
         if (cm.getMetadata() == null) {
@@ -451,11 +524,10 @@ public class SubmissionMailNotifier {
             return Mono.empty();
         }
         return update
-            // 写入失败不落内存标记，保证下轮仍按历史默认剔除并可重试（HALO-092/317）
-            .doOnSuccess(ignored -> legacyMailMigrated = true)
-            .onErrorResume(error -> {
-                log.warn("写入历史默认邮箱迁移标记失败，下轮重试: {}", error.toString());
-                return Mono.empty();
+            .doOnSuccess(ignored -> {
+                if (active(gen)) {
+                    legacyMailMigrated = true;
+                }
             })
             .then();
     }
@@ -471,13 +543,12 @@ public class SubmissionMailNotifier {
             .kind("Reason")
             .name(SUBMISSION_VERIFY_CODE_REASON)
             .build();
-        inFlightDelivery.incrementAndGet();
+        // 在途计数改由 subscribe() 在真正订阅时增减，组装/订阅异常不再泄漏计数（HALO-350）
         return subscribe(email, SUBMISSION_VERIFY_CODE_REASON)
             .then(notificationReasonEmitter.emit(SUBMISSION_VERIFY_CODE_REASON, builder -> builder
                 .author(UserIdentity.anonymousWithEmail(email))
                 .subject(subject)
                 .attributes(Map.of("code", code, RECEIPT_EMAIL_ATTR, email))))
-            .doFinally(signal -> inFlightDelivery.decrementAndGet())
             .then();
     }
 
@@ -603,45 +674,53 @@ public class SubmissionMailNotifier {
         return submission;
     }
 
-    private Mono<Void> publishNew(Submission submission) {
+    /** @return true=已派发（或无需审核链接），false=快捷审核令牌签发失败（HALO-168） */
+    private Mono<Boolean> publishNew(Submission submission) {
         var spec = submission.getSpec();
         var subject = subjectOf(submission, spec == null ? "新投稿" : nullToEmpty(spec.getTitle()));
         var type = spec == null || spec.getType() == null ? "article" : spec.getType();
-        var attributes = new HashMap<String, Object>();
-        attributes.put("title", spec == null ? "" : nullToEmpty(spec.getTitle()));
-        attributes.put("author", spec == null ? "" : nullToEmpty(spec.getAuthor()));
-        attributes.put("contact", spec == null ? "" : nullToEmpty(spec.getContact()));
-        attributes.put("content", spec == null ? "" : nullToEmpty(spec.getContent()));
-        attributes.put("type", typeText(type));
-        attributes.put("url", spec == null ? "" : nullToEmpty(spec.getUrl()));
-        attributes.put("manageUrl",
-            externalLinkProcessor.processLink("/console/plugins/PluginPostSignature"));
+        final long gen = generation.get();
         return staffEmails().flatMap(emails -> {
             if (emails.isEmpty()) {
                 // 没有收件人时不签发令牌：否则会覆盖并作废上一封邮件里仍有效的审核链接（HALO-176）
-                return Mono.empty();
+                return Mono.just(false);
             }
+            var attributes = new HashMap<String, Object>();
+            attributes.put("title", spec == null ? "" : nullToEmpty(spec.getTitle()));
+            attributes.put("author", spec == null ? "" : nullToEmpty(spec.getAuthor()));
+            attributes.put("contact", spec == null ? "" : nullToEmpty(spec.getContact()));
+            attributes.put("content", spec == null ? "" : nullToEmpty(spec.getContent()));
+            attributes.put("type", typeText(type));
+            attributes.put("url", spec == null ? "" : nullToEmpty(spec.getUrl()));
+            attributes.put("manageUrl",
+                externalLinkProcessor.processLink("/console/plugins/PluginPostSignature"));
             // 令牌签发先于 emit；若 emit 失败，仅在仍持有本次签发令牌时才恢复旧令牌，
             // 不能让一次发信故障复活已清令牌或覆盖新签令牌（HALO-176/268）。
             var previousToken = previousTokenOf(submission);
+            var restoreAttempted = new java.util.concurrent.atomic.AtomicBoolean(false);
             return quickReviewAttributes(submission).flatMap(signed -> {
+                if (signed.issueFailed()) {
+                    return Mono.just(false);
+                }
                 attributes.putAll(signed.attributes());
-                // 超时/取消与发信失败都要走条件恢复，否则 10 秒超时取消时可能不执行恢复（HALO-176）
+                var restore = restorePreviousToken(submission, previousToken,
+                    signed.issuedHash(), gen, restoreAttempted);
                 return emitTo(emails, SUBMISSION_REASON, subject, attributes)
                     .timeout(NOTIFY_TIMEOUT)
-                    .onErrorResume(error -> restorePreviousToken(submission, previousToken,
-                        signed.issuedHash()).then(Mono.error(error)))
-                    .doOnCancel(() -> restorePreviousToken(submission, previousToken,
-                        signed.issuedHash()).subscribe());
+                    .onErrorResume(error -> restore.then(Mono.error(error)))
+                    .doOnCancel(() -> restore.subscribe())
+                    .thenReturn(true);
             });
         });
     }
 
-    /** 管理端重发新投稿通知并签发新审核链接（HALO-168）。 */
+    /** 管理端重发新投稿通知并签发新审核链接（HALO-168/307）。 */
     public Mono<Boolean> resendNewNotification(Submission submission) {
-        return staffEmails()
-            .flatMap(emails -> emails.isEmpty() ? Mono.just(false)
-                : publishNew(submission).thenReturn(true))
+        return syncReviewState(true)
+            .flatMap(enabled -> enabled
+                ? staffEmails().flatMap(emails -> emails.isEmpty()
+                    ? Mono.just(false) : publishNew(submission))
+                : Mono.just(false))
             .subscribeOn(Schedulers.boundedElastic())
             .timeout(NOTIFY_TIMEOUT)
             .onErrorResume(error -> {
@@ -650,8 +729,12 @@ public class SubmissionMailNotifier {
             });
     }
 
-    /** 签发结果与本次令牌哈希，供 emit 失败时做条件恢复（HALO-268）。 */
-    private record SignedReviewAttributes(Map<String, Object> attributes, String issuedHash) {}
+    /**
+     * 签发结果、本次令牌哈希与是否签发失败。
+     * issuedHash 在 client.update 后续映射异常时也必须保留，以便条件恢复（HALO-176）。
+     */
+    private record SignedReviewAttributes(Map<String, Object> attributes, String issuedHash,
+        boolean issueFailed) {}
 
     /**
      * 给新投稿通知邮件补上「免登录快捷审核」的三个链接。
@@ -660,49 +743,55 @@ public class SubmissionMailNotifier {
      * 落库失败就退化成「这封邮件没有按钮」，而不是让整封通知发不出去——管理员仍然可以
      * 点「前往后台查看」。</p>
      *
-     * <p>两个返回空 Map 的情况：① 后台没开这个开关（默认关）；
-     * ② 稿件还没落库（测试邮件用的是合成实体，没有 uid，签出来的链接点开只会 404）。</p>
+     * <p>纪元损坏/读失败时禁止签发可用新令牌（issueFailed=true），供 resend 明确报错（HALO-095/308）。</p>
      */
     private Mono<SignedReviewAttributes> quickReviewAttributes(Submission submission) {
         return config().flatMap(cfg -> {
             if (!cfg.isMailQuickReview()) {
-                return Mono.just(new SignedReviewAttributes(Map.of(), null));
+                return Mono.just(new SignedReviewAttributes(Map.of(), null, false));
             }
             // 落库过的稿件才有 version（Halo 写入时置 1），合成实体（测试邮件）没有，
             // 给它签令牌只会签出一个点开就 404 的链接。
             if (submission.getMetadata() == null
                 || submission.getMetadata().getVersion() == null) {
-                return Mono.just(new SignedReviewAttributes(Map.of(), null));
+                return Mono.just(new SignedReviewAttributes(Map.of(), null, false));
             }
-            var ttlHours = ReviewTokens.clampTtlHours(cfg.getMailQuickReviewTtlHours());
-            var token = ReviewTokens.assign(submission, Instant.now(),
-                Duration.ofHours(ttlHours), quickReviewEpoch);
-            var issuedHash = submission.getMetadata().getAnnotations()
-                .get(ReviewTokens.ANNO_TOKEN);
-            return client.update(submission)
-                .map(saved -> {
-                    var base = "/apis/api.plugin.halo.run/v1alpha1"
-                        + SubmissionReviewEndpoint.BASE_PATH
-                        + "?name=" + saved.getMetadata().getName()
-                        + "&token=" + token;
-                    Map<String, Object> attributes = new HashMap<>();
-                    attributes.put("reviewUrl", externalLinkProcessor.processLink(base));
-                    attributes.put("acceptUrl",
-                        externalLinkProcessor.processLink(base + "&action=accept"));
-                    attributes.put("rejectUrl",
-                        externalLinkProcessor.processLink(base + "&action=reject"));
-                    attributes.put("reviewTtlHours", String.valueOf(ttlHours));
-                    // 整句由后端拼好再交给模板：纯文本体的行内表达式里做多段字符串
-                    // 拼接会让 Thymeleaf 整行放弃渲染（实测会原样输出 [(${...})]）。
-                    attributes.put("reviewTtlText",
-                        "链接有效期 " + ttlHours + " 小时，且只能用一次。");
-                    return new SignedReviewAttributes(attributes, issuedHash);
-                })
-                .onErrorResume(error -> {
-                    // 并发更新撞车（比如管理员恰好同时在处理这篇稿）不该拖累通知。
-                    log.warn("签发快捷审核令牌失败，本次通知不带审核按钮: {}", error.toString());
-                    return Mono.just(new SignedReviewAttributes(Map.of(), null));
-                });
+            return currentQuickReviewEpoch().flatMap(epoch -> {
+                if (epoch <= 0) {
+                    log.warn("快捷审核纪元不可用，禁止签发审核令牌");
+                    return Mono.just(new SignedReviewAttributes(Map.of(), null, true));
+                }
+                var ttlHours = ReviewTokens.clampTtlHours(cfg.getMailQuickReviewTtlHours());
+                var token = ReviewTokens.assign(submission, Instant.now(),
+                    Duration.ofHours(ttlHours), epoch);
+                var issuedHash = submission.getMetadata().getAnnotations()
+                    .get(ReviewTokens.ANNO_TOKEN);
+                return Mono.defer(() -> client.update(submission)
+                    .map(saved -> {
+                        var base = "/apis/api.plugin.halo.run/v1alpha1"
+                            + SubmissionReviewEndpoint.BASE_PATH
+                            + "?name=" + saved.getMetadata().getName()
+                            + "&token=" + token;
+                        Map<String, Object> attributes = new HashMap<>();
+                        attributes.put("reviewUrl", externalLinkProcessor.processLink(base));
+                        attributes.put("acceptUrl",
+                            externalLinkProcessor.processLink(base + "&action=accept"));
+                        attributes.put("rejectUrl",
+                            externalLinkProcessor.processLink(base + "&action=reject"));
+                        attributes.put("reviewTtlHours", String.valueOf(ttlHours));
+                        // 整句由后端拼好再交给模板：纯文本体的行内表达式里做多段字符串
+                        // 拼接会让 Thymeleaf 整行放弃渲染（实测会原样输出 [(${...})]）。
+                        attributes.put("reviewTtlText",
+                            "链接有效期 " + ttlHours + " 小时，且只能用一次。");
+                        return new SignedReviewAttributes(attributes, issuedHash, false);
+                    }))
+                    .onErrorResume(error -> {
+                        // 并发更新撞车（比如管理员恰好同时在处理这篇稿）不该拖累通知，
+                        // 但保留 issuedHash 供 emit 失败时条件恢复（HALO-176）
+                        log.warn("签发快捷审核令牌失败，本次通知不带审核按钮: {}", error.toString());
+                        return Mono.just(new SignedReviewAttributes(Map.of(), issuedHash, false));
+                    });
+            });
         });
     }
 
@@ -734,10 +823,12 @@ public class SubmissionMailNotifier {
      * 仅当当前注解仍是本次签发的值才恢复；旧令牌纪元已失效或为历史明文时绝不写回。
      */
     private Mono<Void> restorePreviousToken(Submission submission,
-        java.util.Map<String, String> previous, String issuedHash) {
-        if (stopped || issuedHash == null || submission == null
+        java.util.Map<String, String> previous, String issuedHash, long gen,
+        java.util.concurrent.atomic.AtomicBoolean restoreAttempted) {
+        if (!active(gen) || issuedHash == null || submission == null
             || submission.getMetadata() == null
-            || submission.getMetadata().getVersion() == null) {
+            || submission.getMetadata().getVersion() == null
+            || !restoreAttempted.compareAndSet(false, true)) {
             return Mono.empty();
         }
         var currentEpoch = quickReviewEpoch();
@@ -759,8 +850,9 @@ public class SubmissionMailNotifier {
                 ReviewTokens.clear(latest);
                 if (StringUtils.isNotBlank(previousEpoch)) {
                     annotations.put(ReviewTokens.ANNO_EPOCH, previousEpoch);
-                } else if (currentEpoch > 0) {
-                    annotations.put(ReviewTokens.ANNO_EPOCH, String.valueOf(currentEpoch));
+                } else {
+                    // 无 epoch 旧令牌绝不盖上当前 epoch，按无 epoch 口径一律失效（HALO-268/095）
+                    annotations.remove(ReviewTokens.ANNO_EPOCH);
                 }
                 // 历史明文令牌绝不写回注解（HALO-268）
                 if (!ReviewTokens.isLegacyPlaintext(previous.get(ReviewTokens.ANNO_TOKEN))) {
@@ -779,9 +871,15 @@ public class SubmissionMailNotifier {
      * 单次配置快照，避免两次读取结论自相矛盾（HALO-271）。
      */
     public Mono<ConfigStatus> configStatus() {
-        return config().map(cfg -> new ConfigStatus(cfg.isSubmitByWeb(), cfg.isSubmitByEmail(),
-            cfg.isNotifySubmitter(), cfg.isMailQuickReview(),
-            !staffEmailsOf(cfg).isEmpty(), cfg.isConfigReadFailed()));
+        final long gen = generation.get();
+        return config().flatMap(cfg -> syncReviewStateIfStaff(cfg.isMailQuickReview())
+            .map(enabled -> !active(gen) ? false : enabled)
+            .map(enabled -> {
+                cfg.setMailQuickReview(enabled);
+                return new ConfigStatus(cfg.isSubmitByWeb(), cfg.isSubmitByEmail(),
+                    cfg.isNotifySubmitter(), enabled,
+                    !staffEmailsOf(cfg).isEmpty(), cfg.isConfigReadFailed());
+            }));
     }
 
     /** 后台投稿配置状态（不含任何邮箱地址与稿件内容）。 */
@@ -808,15 +906,18 @@ public class SubmissionMailNotifier {
         new java.util.concurrent.atomic.AtomicBoolean(false);
 
     Mono<Void> cleanupStaleSubscriptions() {
+        final long gen = generation.get();
         long now = System.currentTimeMillis();
-        if (stopped || inFlightDelivery.get() > 0
+        if (!active(gen) || inFlightDelivery.get() > 0
             || now - lastSubscriptionPruneAt < Duration.ofHours(1).toMillis()
             || !cleaningSubscriptions.compareAndSet(false, true)) {
             return Mono.empty();
         }
+        // 启动时先推进节流戳，删除持续失败也不会每次发码都重复全页扫描（HALO-311/350）
+        lastSubscriptionPruneAt = now;
         var cutoff = Instant.now().minus(SUBSCRIPTION_TTL);
         return cleanupStaleSubscriptionsAfter(subscriptionCleanupCursor, cutoff, 0,
-                new java.util.concurrent.atomic.AtomicInteger(0))
+                new java.util.concurrent.atomic.AtomicInteger(0), gen)
             .onErrorResume(error -> {
                 log.warn("订阅清理失败（不影响投稿通知）: {}", error.toString());
                 return Mono.empty();
@@ -825,13 +926,13 @@ public class SubmissionMailNotifier {
     }
 
     /**
-     * 按 metadata.name 游标分页扫描通知订阅（HALO-093/311）：
-     * 单轮最多扫 SUBSCRIPTION_PRUNE_THRESHOLD 条；单条删除失败则不推进游标与节流戳，下轮补删；
-     * 单飞由 cleaningSubscriptions CAS 保证，且 inFlightDelivery > 0 时整轮跳过。
+     * 按 metadata.name 游标分页扫描通知订阅（HALO-093/311/350）：
+     * 单轮最多扫 SUBSCRIPTION_PRUNE_THRESHOLD 条；删除前重查在用状态与在途发信数，
+     * 避免清理与发信竞态删掉刚建立/正在使用的订阅；失败保留游标供下轮补删。
      */
     private Mono<Void> cleanupStaleSubscriptionsAfter(String cursor, Instant cutoff,
-            int scanned, java.util.concurrent.atomic.AtomicInteger failures) {
-        if (stopped || scanned >= SUBSCRIPTION_PRUNE_THRESHOLD) {
+            int scanned, java.util.concurrent.atomic.AtomicInteger failures, long gen) {
+        if (!active(gen) || scanned >= SUBSCRIPTION_PRUNE_THRESHOLD) {
             return Mono.empty();
         }
         var options = cursor == null ? new ListOptions()
@@ -844,16 +945,15 @@ public class SubmissionMailNotifier {
                 var items = result.getItems() == null ? java.util.List
                     .<run.halo.app.core.extension.notification.Subscription>of()
                     : result.getItems();
-                if (items.isEmpty() || stopped) {
-                    if (!stopped && failures.get() == 0) {
+                if (items.isEmpty() || !active(gen)) {
+                    if (active(gen) && failures.get() == 0) {
                         subscriptionCleanupCursor = null;
-                        lastSubscriptionPruneAt = System.currentTimeMillis();
                     }
                     return Mono.<Void>empty();
                 }
                 var last = items.get(items.size() - 1).getMetadata().getName();
                 var stale = items.stream()
-                    .filter(sub -> !stopped && sub.getSpec() != null
+                    .filter(sub -> active(gen) && sub.getSpec() != null
                         && sub.getSpec().getReason() != null
                         && isOwnReason(sub.getSpec().getReason().getReasonType())
                         && sub.getMetadata() != null
@@ -863,10 +963,18 @@ public class SubmissionMailNotifier {
                     .toList();
                 return reactor.core.publisher.Flux.fromIterable(stale)
                     .flatMap(sub -> {
-                        if (stopped) {
+                        if (!active(gen) || inFlightDelivery.get() > 0 || isRecentlyUsed(sub)) {
                             return Mono.<Void>empty();
                         }
-                        return client.delete(sub)
+                        // 删除前重取复查：与 subscribe+emit 竞态下绝不删刚被使用的订阅
+                        return client.fetch(run.halo.app.core.extension.notification.Subscription.class,
+                                sub.getMetadata().getName())
+                            .filter(latest -> active(gen) && inFlightDelivery.get() == 0
+                                && !isRecentlyUsed(latest)
+                                && latest.getMetadata() != null
+                                && latest.getMetadata().getCreationTimestamp() != null
+                                && latest.getMetadata().getCreationTimestamp().isBefore(cutoff))
+                            .flatMap(client::delete)
                             .doOnError(error -> {
                                 failures.incrementAndGet();
                                 log.warn("清理过期通知订阅失败: {}", error.toString());
@@ -875,17 +983,16 @@ public class SubmissionMailNotifier {
                             .then();
                     }, 4)
                     .then(Mono.defer(() -> {
-                        if (stopped || failures.get() > 0) {
-                            // 删除失败不推进节流戳与游标，保证下轮补删
+                        if (!active(gen) || failures.get() > 0) {
+                            // 删除失败保留游标供下轮补删，但节流戳已推进避免反复全扫
                             return Mono.<Void>empty();
                         }
                         subscriptionCleanupCursor = items.size() < SUBSCRIPTION_PAGE_SIZE
                             ? null : last;
-                        lastSubscriptionPruneAt = System.currentTimeMillis();
                         return items.size() < SUBSCRIPTION_PAGE_SIZE
                             ? Mono.<Void>empty()
                             : cleanupStaleSubscriptionsAfter(last, cutoff,
-                                scanned + items.size(), failures);
+                                scanned + items.size(), failures, gen);
                     }));
             });
     }
@@ -912,26 +1019,28 @@ public class SubmissionMailNotifier {
         return OWN_REASONS.contains(reasonType);
     }
 
-    /** 启动维护统一入口（HALO-271/313）：游标分页 + 写前复查 stopped。 */
+    /** 启动维护统一入口（HALO-271/313）：游标分页 + 代次号守卫，旧代次派发写不进新周期。 */
     Mono<Void> runStartupMaintenance() {
+        final long gen = generation.get();
         return Mono.whenDelayError(
                 migrateLegacyDefaultEmails(),
-                cleanupLegacyReviewTokens(),
+                cleanupLegacyReviewTokensAfter(null, 0, gen),
                 cleanupStaleSubscriptions(),
-                normalizeLegacyContacts())
+                normalizeLegacyContactsAfter(null, 0, gen))
             .subscribeOn(Schedulers.boundedElastic())
             .then();
     }
 
     /** 启动时清理注解里残留的历史明文审核令牌（HALO-168），按 metadata.name 游标分页（HALO-271）。 */
     Mono<Void> cleanupLegacyReviewTokens() {
-        return Mono.defer(() -> cleanupLegacyReviewTokensAfter(null, 0))
+        final long gen = generation.get();
+        return Mono.defer(() -> cleanupLegacyReviewTokensAfter(null, 0, gen))
             .retryWhen(reactor.util.retry.Retry.backoff(2, Duration.ofSeconds(1))
-                .filter(error -> !stopped));
+                .filter(error -> active(gen)));
     }
 
-    private Mono<Void> cleanupLegacyReviewTokensAfter(String cursor, int batches) {
-        if (stopped || batches >= 10_000) {
+    private Mono<Void> cleanupLegacyReviewTokensAfter(String cursor, int batches, long gen) {
+        if (!active(gen) || batches >= 10_000) {
             return Mono.empty();
         }
         var options = cursor == null ? new ListOptions()
@@ -942,36 +1051,33 @@ public class SubmissionMailNotifier {
                     Sort.by(Sort.Order.asc("metadata.name"))))
             .flatMap(result -> {
                 var items = result.getItems() == null ? List.<Submission>of() : result.getItems();
-                if (items.isEmpty() || stopped) {
+                if (items.isEmpty() || !active(gen)) {
                     return Mono.<Void>empty();
                 }
                 return Flux.fromIterable(items)
-                    .filter(sub -> !stopped && ReviewTokens.scrubLegacyPlaintext(sub))
-                    .flatMap(sub -> stopped ? Mono.<Submission>empty()
+                    .filter(sub -> active(gen) && ReviewTokens.scrubLegacyPlaintext(sub))
+                    .flatMap(sub -> !active(gen) ? Mono.<Submission>empty()
                         : client.update(sub).doOnSuccess(ignored ->
                             log.info("已清理历史明文审核令牌: submission={}",
                                 sub.getMetadata().getName())), 4)
                     .then(items.size() < 200 ? Mono.<Void>empty()
                         : cleanupLegacyReviewTokensAfter(
-                            items.get(items.size() - 1).getMetadata().getName(), batches + 1));
+                            items.get(items.size() - 1).getMetadata().getName(), batches + 1, gen));
             });
     }
 
     /**
-     * 存量混合大小写联系方式归一为小写（HALO-112）：查重按 spec.contact 索引精确匹配小写，
-     * 启动时把历史大小写混杂的 PENDING 投稿归一化，避免同一邮箱换大小写绕过查重。
-     * 走分页游标 + 有界并发，stop 后不再派发写操作。
+     * 存量联系方式归一为 trim+小写（HALO-112/351）：查重按 spec.contact 索引精确匹配小写，
+     * 启动时把历史大小写/带空格混杂的投稿归一化。逐条容错 + 单条有界重试，毒丸记录不中断全轮；
+     * 归一化碰撞（两篇同联系人）输出明确报告，不静默合并或误删。
      */
     Mono<Void> normalizeLegacyContacts() {
-        return Mono.defer(() -> normalizeLegacyContactsAfter(null, 0))
-            .onErrorResume(error -> {
-                log.warn("归一化历史联系方式大小写失败（不影响投稿）: {}", error.toString());
-                return Mono.empty();
-            });
+        final long gen = generation.get();
+        return normalizeLegacyContactsAfter(null, 0, gen);
     }
 
-    private Mono<Void> normalizeLegacyContactsAfter(String cursor, int batches) {
-        if (stopped || batches >= 10_000) {
+    private Mono<Void> normalizeLegacyContactsAfter(String cursor, int batches, long gen) {
+        if (!active(gen) || batches >= 10_000) {
             return Mono.empty();
         }
         var options = cursor == null ? new ListOptions()
@@ -982,25 +1088,77 @@ public class SubmissionMailNotifier {
                     Sort.by(Sort.Order.asc("metadata.name"))))
             .flatMap(result -> {
                 var items = result.getItems() == null ? List.<Submission>of() : result.getItems();
-                if (items.isEmpty() || stopped) {
+                if (items.isEmpty() || !active(gen)) {
                     return Mono.<Void>empty();
                 }
+                var collisions = new java.util.HashMap<String, java.util.List<String>>();
                 return Flux.fromIterable(items)
-                    .filter(sub -> !stopped && sub.getSpec() != null
+                    .filter(sub -> active(gen) && sub.getSpec() != null
                         && StringUtils.isNotBlank(sub.getSpec().getContact())
-                        && !sub.getSpec().getContact().equals(sub.getSpec().getContact()
-                            .toLowerCase(java.util.Locale.ROOT)))
+                        && !normalizedContact(sub.getSpec().getContact())
+                            .equals(sub.getSpec().getContact()))
                     .flatMap(sub -> {
-                        if (stopped) {
+                        if (!active(gen)) {
                             return Mono.<Submission>empty();
                         }
-                        sub.getSpec().setContact(
-                            sub.getSpec().getContact().trim().toLowerCase(java.util.Locale.ROOT));
-                        return client.update(sub);
+                        var normalized = normalizedContact(sub.getSpec().getContact());
+                        return client.listAll(Submission.class,
+                                ListOptions.builder()
+                                    .andQuery(run.halo.app.extension.index.query.Queries.equal(
+                                        "spec.contact", normalized))
+                                    .build(),
+                                Sort.unsorted())
+                            .filter(other -> !sub.getMetadata().getName()
+                                .equals(other.getMetadata().getName()))
+                            .hasElements()
+                            .flatMap(hasCollision -> {
+                                if (Boolean.TRUE.equals(hasCollision)) {
+                                    collisions.computeIfAbsent(normalized,
+                                            k -> new java.util.ArrayList<>())
+                                        .add(sub.getMetadata().getName());
+                                    return Mono.<Submission>empty();
+                                }
+                                sub.getSpec().setContact(normalized);
+                                return normalizeOne(sub, gen, 2);
+                            });
                     }, 4)
+                    .doOnComplete(() -> collisions.forEach((contact, names) ->
+                        log.warn("历史联系方式归一化碰撞（已跳过，需人工核对）: contact={} names={}",
+                            maskForLog(contact), names)))
                     .then(items.size() < 200 ? Mono.<Void>empty()
                         : normalizeLegacyContactsAfter(
-                            items.get(items.size() - 1).getMetadata().getName(), batches + 1));
+                            items.get(items.size() - 1).getMetadata().getName(), batches + 1, gen));
+            });
+    }
+
+    private static String normalizedContact(String raw) {
+        return raw == null ? "" : raw.trim().toLowerCase(java.util.Locale.ROOT);
+    }
+
+    /** 归一化日志不输出完整联系方式（PII 口径）。 */
+    private static String maskForLog(String contact) {
+        return StringUtils.isBlank(contact) ? "" : SubmissionViewEndpoint.maskContact(contact);
+    }
+
+    private Mono<Submission> normalizeOne(Submission sub, long gen, int retries) {
+        if (!active(gen)) {
+            return Mono.empty();
+        }
+        return client.update(sub)
+            .onErrorResume(HighlightsEndpoint::isOptimisticLockFailure, error -> retries <= 0
+                ? Mono.<Submission>empty()
+                : client.fetch(Submission.class, sub.getMetadata().getName())
+                    .flatMap(latest -> {
+                        if (latest.getSpec() == null) {
+                            return Mono.<Submission>empty();
+                        }
+                        latest.getSpec().setContact(normalizedContact(latest.getSpec().getContact()));
+                        return normalizeOne(latest, gen, retries - 1);
+                    }))
+            .onErrorResume(error -> {
+                log.warn("单条历史联系方式归一化失败（继续本轮其余记录）: name={} err={}",
+                    sub.getMetadata().getName(), error.toString());
+                return Mono.empty();
             });
     }
 
@@ -1090,7 +1248,6 @@ public class SubmissionMailNotifier {
         if (targets.isEmpty()) {
             return Mono.empty();
         }
-        inFlightDelivery.incrementAndGet();
         return Flux.fromIterable(targets)
             .concatMap(email -> {
                 var attributes = new HashMap<>(baseAttributes);
@@ -1102,7 +1259,6 @@ public class SubmissionMailNotifier {
                         .attributes(attributes)))
                     .then();
             })
-            .doFinally(signal -> inFlightDelivery.decrementAndGet())
             .then();
     }
 
@@ -1125,9 +1281,27 @@ public class SubmissionMailNotifier {
             "props.%s == '%s'".formatted(RECEIPT_EMAIL_ATTR, escapeExpressionValue(email)));
         var subscriber = new Subscription.Subscriber();
         subscriber.setName(UserIdentity.anonymousWithEmail(email).name());
-        activeSubscriptions.put(subscriber.getName() + "|" + reasonType,
-            System.currentTimeMillis());
-        return notificationCenter.subscribe(subscriber, interestReason).then();
+        var key = subscriber.getName() + "|" + reasonType;
+        // 订阅期计数：真正订阅时 +1、结束/取消/异常时 -1，组装期异常不泄漏（HALO-311/350）
+        return Mono.defer(() -> {
+            inFlightDelivery.incrementAndGet();
+            activeSubscriptions.put(key, System.currentTimeMillis());
+            evictStaleActiveSubscriptions();
+            return notificationCenter.subscribe(subscriber, interestReason).then();
+        }).doFinally(signal -> inFlightDelivery.decrementAndGet());
+    }
+
+    /** activeSubscriptions 加 TTL 与规模上限淘汰，避免 PII 常驻内存（HALO-311/350）。 */
+    private void evictStaleActiveSubscriptions() {
+        long now = System.currentTimeMillis();
+        long ttl = SUBSCRIPTION_TTL.toMillis();
+        activeSubscriptions.entrySet().removeIf(entry -> now - entry.getValue() >= ttl);
+        if (activeSubscriptions.size() > 10_000) {
+            activeSubscriptions.entrySet().stream()
+                .sorted(java.util.Map.Entry.comparingByValue())
+                .limit(activeSubscriptions.size() - 10_000)
+                .forEach(entry -> activeSubscriptions.remove(entry.getKey()));
+        }
     }
 
     private static String escapeExpressionValue(String value) {

@@ -276,6 +276,11 @@ public class SubmissionAdminEndpoint implements CustomEndpoint {
                         ? Mono.<Void>empty()
                         : Mono.error(new IllegalArgumentException(
                             "邮件快捷审核开关已关闭，本次未签发新的审核链接，请到后台直接处理")))
+                    .then(mailNotifier.currentQuickReviewEpoch())
+                    .flatMap(epoch -> epoch <= 0
+                        ? Mono.<Integer>error(new IllegalArgumentException(
+                            "审核令牌纪元不可用，暂不能签发新审核链接，请检查插件设置与配置存储"))
+                        : Mono.just(epoch))
                     .then(mailNotifier.staffEmails())
                     .flatMap(emails -> emails.isEmpty()
                         ? Mono.<String>error(new IllegalArgumentException(
@@ -284,7 +289,7 @@ public class SubmissionAdminEndpoint implements CustomEndpoint {
                             .flatMap(dispatched -> dispatched
                                 ? Mono.just(name)
                                 : Mono.<String>error(new IllegalArgumentException(
-                                    "审核邮件派发失败，请检查通知器配置并查看插件日志"))));
+                                    "审核邮件派发或审核令牌落库失败，请检查通知器配置并查看插件日志"))));
             })
             .flatMap(ignored -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(new java.util.LinkedHashMap<String, Object>(

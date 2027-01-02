@@ -197,8 +197,9 @@ final class ReviewTokens {
             } catch (NumberFormatException ex) {
                 return Verdict.EXPIRED;
             }
-        } else if (currentEpoch > 1) {
-            // 旧令牌无纪元号，开关切换后一律失效
+        } else {
+            // 无 epoch 的旧令牌一律失效（含 currentEpoch<=1 或 -1 读失败），
+            // 与「-1 作废」口径统一，避免旧链接绕过纪元校验（HALO-095/268/308）
             return Verdict.EXPIRED;
         }
         var expires = annotations.get(ANNO_EXPIRES);
